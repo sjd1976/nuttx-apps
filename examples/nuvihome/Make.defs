@@ -1,0 +1,3 @@
+ifneq ($(CONFIG_EXAMPLES_NUVIHOME),)
+CONFIGURED_APPS += $(APPDIR)/examples/nuvihome
+endif

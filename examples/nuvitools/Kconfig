@@ -1,0 +1,12 @@
+#
+# For a description of the syntax of this configuration file,
+# see the file kconfig-language.txt in the NuttX tools/ directory.
+#
+
+config EXAMPLES_NUVITOOLS
+	tristate "nuvi52 debug tools (prof, snap)"
+	default n
+	---help---
+		prof: sampling-profiler report from the tick ISR ring at
+		0x11e00000.  snap: RLE + base64 screenshot to the console
+		(decode with tools/nuvi52/nuvisnap.py).

@@ -1,0 +1,24 @@
+config EXAMPLES_NUVIGPS
+	tristate "nuvi52 / nuvi1390 GPS service + 'gps' command"
+	default n
+	depends on MT3351_GPS || STA206X_GPS
+	---help---
+		Boots the on-chip GPS core through /dev/gps0, answers its epochs
+		and computes position fixes (gps_nav.c).  NSH: gps start [rawfile] |
+		stop | (status) | sats.  The launcher uses the same API.
+
+if EXAMPLES_NUVIGPS
+
+config EXAMPLES_NUVIGPS_PROGNAME
+	string "Program name"
+	default "gps"
+
+config EXAMPLES_NUVIGPS_PRIORITY
+	int "Task priority"
+	default 100
+
+config EXAMPLES_NUVIGPS_STACKSIZE
+	int "Stack size"
+	default 4096
+
+endif

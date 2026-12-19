@@ -1,0 +1,25 @@
+config EXAMPLES_NUVIBT
+	tristate "nuvi1390 Bluetooth (RoadTunes VM protocol) + 'bt' command"
+	default n
+	depends on STA206X_BC5
+	---help---
+		Client of /dev/btvm (BC5 RoadTunes VM messages, BCSP channel 13):
+		protocol helpers (bt_vm.c) used by the launcher's Phone screen and
+		an NSH command: bt [status] | raw OP [W...] | mon [SECS] | on | off
+		| dial NUMBER | answer | reject | end | vol N.
+
+if EXAMPLES_NUVIBT
+
+config EXAMPLES_NUVIBT_PROGNAME
+	string "Program name"
+	default "bt"
+
+config EXAMPLES_NUVIBT_PRIORITY
+	int "Task priority"
+	default 100
+
+config EXAMPLES_NUVIBT_STACKSIZE
+	int "Stack size"
+	default 4096
+
+endif

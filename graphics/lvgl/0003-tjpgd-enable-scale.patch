@@ -1,0 +1,11 @@
+--- a/src/libs/tjpgd/tjpgdcnf.h	2026-11-22 22:16:03.409127453 -0800
++++ b/src/libs/tjpgd/tjpgdcnf.h	2026-11-22 22:16:03.409127453 -0800
+@@ -12,7 +12,7 @@
+ /  2: Grayscale (8-bit/pix)
+ */
+ 
+-#define JD_USE_SCALE    0
++#define JD_USE_SCALE    1
+ /* Switches output descaling feature.
+ /  0: Disable
+ /  1: Enable

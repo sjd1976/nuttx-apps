@@ -1,0 +1,3 @@
+ifneq ($(CONFIG_EXAMPLES_NUVINIT),)
+CONFIGURED_APPS += $(APPDIR)/examples/nuvinit
+endif

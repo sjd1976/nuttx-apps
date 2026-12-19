@@ -1,0 +1,52 @@
+config EXAMPLES_NUVIHOME
+	tristate "nuvi52 LVGL home screen / app launcher"
+	default n
+	depends on GRAPHICS_LVGL && LV_USE_NUTTX
+	---help---
+		Home screen with a status bar and big tiles: Paint, Widgets demo,
+		Touch test, System info (and placeholders for Files/Backlight).
+
+if EXAMPLES_NUVIHOME
+
+config EXAMPLES_NUVIHOME_PROGNAME
+	string "Program name"
+	default "home"
+
+config EXAMPLES_NUVIHOME_GPS_IDLE_OFF_MIN
+	int "Stop the GPS after the screen has been dark this many minutes (0 = never)"
+	default 0
+	depends on EXAMPLES_NUVIGPS
+	---help---
+		Power saving: the receiver restarts when the screen comes back
+		(cold start without a backup battery).
+
+config EXAMPLES_NUVIHOME_UTCOFF_MIN
+	int "Default time zone offset from UTC in minutes (standard time)"
+	default 0
+	---help---
+		Used until a settings file sets another one. Pacific = -480.
+
+config EXAMPLES_NUVIHOME_US_DST
+	bool "Apply US daylight saving time rules"
+	default n
+	---help---
+		Adds one hour from the second Sunday in March, 02:00 local, to
+		the first Sunday in November, 02:00 local (US rules since 2007).
+
+config EXAMPLES_NUVIHOME_TOUR_IDLE
+	int "GPS auto-tour after N seconds idle (0 = only via the chip)"
+	default 60
+	---help---
+		The GPS screen starts its auto-tour (cycling the views) after this
+		many seconds without a touch.  0 = never by itself; the tour chip
+		still starts it by hand.
+
+config EXAMPLES_NUVIHOME_PRIORITY
+	int "Task priority"
+	default 100
+
+config EXAMPLES_NUVIHOME_STACKSIZE
+	int "Stack size"
+	default 32768
+
+endif

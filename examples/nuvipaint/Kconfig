@@ -1,0 +1,23 @@
+config EXAMPLES_NUVIPAINT
+	tristate "nuvi52 finger-painting demo"
+	default n
+	depends on VIDEO_FB && INPUT_TOUCHSCREEN
+	---help---
+		Draw on /dev/fb0 with /dev/input0.  Top bar: colour swatches and
+		a clear button.
+
+if EXAMPLES_NUVIPAINT
+
+config EXAMPLES_NUVIPAINT_PROGNAME
+	string "Program name"
+	default "paint"
+
+config EXAMPLES_NUVIPAINT_PRIORITY
+	int "Task priority"
+	default 100
+
+config EXAMPLES_NUVIPAINT_STACKSIZE
+	int "Stack size"
+	default DEFAULT_TASK_STACKSIZE
+
+endif
