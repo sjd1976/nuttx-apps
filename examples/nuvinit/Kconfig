@@ -1,0 +1,6 @@
+config EXAMPLES_NUVINIT
+	bool "nuvi52 init: start the launcher at boot, then NSH"
+	default n
+	depends on EXAMPLES_NUVIHOME && NSH_LIBRARY
+	---help---
+		Set CONFIG_INIT_ENTRYPOINT="nuvinit_main" to use it.
