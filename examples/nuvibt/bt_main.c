@@ -20,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #include <nuttx/audio/audio.h>
 #include <unistd.h>
@@ -40,8 +42,9 @@ static void show_state(void)
          st.powered < 0 ? "?" : st.powered ? "on" : "off", st.dev,
          st.conn_state, st.conn_profiles, st.call, st.call_state,
          st.call_audio, st.number);
-  printf("    phone %s, mic %s, sco %d\n",
+  printf("    phone %s, spp %s, mic %s, sco %d\n",
          bt_connected(&st) ? "connected" : "not connected",
+         (st.conn_profiles & BTPROF_SPP) ? "connected" : "not connected",
          st.mic_muted ? "muted" : "on", st.sco);
   printf("    rx %lu (events %lu), last %03x, last reply %03x status %u\n",
          (unsigned long)st.rx, (unsigned long)st.events, st.last_id,
@@ -231,8 +234,140 @@ int main(int argc, FAR char *argv[])
       return 0;
     }
 
+  if (strcmp(argv[1], "spp") == 0 && argc >= 3)
+    {
+      struct bt_state_s st;
+      int dev;
+
+      bt_get_state(&st);
+      dev = st.spp_dev > 0 ? st.spp_dev : (st.dev > 0 ? st.dev : 1);
+
+      if (strcmp(argv[2], "connect") == 0 ||
+          strcmp(argv[2], "disconnect") == 0)
+        {
+          int ret;
+
+          if (argc >= 4)
+            {
+              dev = atoi(argv[3]);
+            }
+
+          ret = argv[2][0] == 'c' ? bt_spp_connect(dev)
+                                  : bt_spp_disconnect(dev);
+          if (report(argv[2], ret))
+            {
+              return 1;
+            }
+
+          monitor(&pos, 2000);
+          return 0;
+        }
+
+      if (strcmp(argv[2], "send") == 0 && argc >= 4)
+        {
+          char out[256];
+          size_t n = 0;
+          int fd;
+          ssize_t w;
+
+          for (int i = 3; i < argc && n < sizeof(out) - 3; i++)
+            {
+              if (i > 3)
+                {
+                  out[n++] = ' ';
+                }
+
+              size_t l = strlen(argv[i]);
+              if (n + l > sizeof(out) - 3)
+                {
+                  l = sizeof(out) - 3 - n;
+                }
+
+              memcpy(out + n, argv[i], l);
+              n += l;
+            }
+
+          out[n++] = '\r';
+          out[n++] = '\n';
+          fd = open("/dev/btspp", O_WRONLY);
+          if (fd < 0)
+            {
+              printf("bt: open /dev/btspp failed: %d\n", -errno);
+              return 1;
+            }
+
+          w = write(fd, out, n);
+          close(fd);
+          if (w < 0)
+            {
+              printf("bt: spp send failed: %d\n", -errno);
+              return 1;
+            }
+
+          printf("bt: spp sent %d bytes\n", (int)w);
+          return 0;
+        }
+
+      if (strcmp(argv[2], "rx") == 0)
+        {
+          int secs = argc >= 4 ? atoi(argv[3]) : 15;
+          struct timespec t0, now;
+          uint8_t buf[128];
+          int fd;
+
+          fd = open("/dev/btspp", O_RDONLY);
+          if (fd < 0)
+            {
+              printf("bt: open /dev/btspp failed: %d\n", -errno);
+              return 1;
+            }
+
+          clock_gettime(CLOCK_MONOTONIC, &t0);
+          for (; ; )
+            {
+              ssize_t r = read(fd, buf, sizeof(buf));
+
+              if (r > 0)
+                {
+                  for (ssize_t i = 0; i < r; i++)
+                    {
+                      uint8_t c = buf[i];
+
+                      if (c == '\r' || c == '\n' || (c >= 0x20 && c < 0x7f))
+                        {
+                          putchar(c);
+                        }
+                      else
+                        {
+                          printf("\\x%02x", c);
+                        }
+                    }
+
+                  fflush(stdout);
+                }
+              else if (r < 0 && errno != EAGAIN)
+                {
+                  printf("bt: spp read failed: %d\n", -errno);
+                  close(fd);
+                  return 1;
+                }
+
+              clock_gettime(CLOCK_MONOTONIC, &now);
+              if (now.tv_sec - t0.tv_sec >= secs)
+                {
+                  break;
+                }
+            }
+
+          close(fd);
+          return 0;
+        }
+    }
+
   printf("usage: bt [status] | mon [secs] | raw OP [W..] | on | off |\n"
          "       mute on|off | pairsave | audio on|off |\n"
-         "       dial NUMBER | answer | reject | end | vol 0..15\n");
+         "       dial NUMBER | answer | reject | end | vol 0..15 |\n"
+         "       spp send TEXT... | spp rx [secs] |\n"
+         "       spp connect [dev] | spp disconnect [dev]\n");
   return 1;
 }

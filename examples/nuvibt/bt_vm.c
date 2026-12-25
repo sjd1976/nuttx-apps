@@ -56,7 +56,7 @@ g_names[] =
   { 0x00, "power_on" },     { 0x01, "power_off" },
   { 0x02, "local_02" },     { 0x04, "local_04" },
   { 0x06, "conn_06" },      { 0x08, "conn_08" },
-  { 0x09, "connect" },      { 0x0b, "conn_0b" },
+  { 0x09, "connect" },      { 0x0b, "conn_prof" },
   { 0x0c, "disc_profile" }, { 0x0d, "dial" },
   { 0x0e, "call_end" },     { 0x0f, "call_answer" },
   { 0x10, "call_reject" }, { 0x11, "dtmf?" },
@@ -200,16 +200,32 @@ static void update_state(const struct bt_msg_s *m)
 
         if (np >= 2 && p[0] != 0)
           {
+            uint16_t prof = np >= 3 ? p[2] : 1;
+
             g_st.conn_state = p[1];
-            g_st.dev = p[0];
+            if ((prof & BTPROF_HFP) != 0 || g_st.dev == 0)
+              {
+                g_st.dev = p[0];
+              }
+
+            if ((prof & BTPROF_SPP) != 0)
+              {
+                g_st.spp_dev = (p[1] == 0) ? p[0] : 0;
+              }
+
             if (p[1] == 0)
               {
-                g_st.conn_profiles |= np >= 3 ? p[2] : 1;
+                g_st.conn_profiles |= prof;
               }
             else if (p[1] == 2 || p[1] == 3)
               {
                 g_st.conn_profiles &= ~(np >= 3 ? p[2] : 0xffff);
-                if (g_st.conn_profiles == 0)
+                if ((g_st.conn_profiles & BTPROF_SPP) == 0)
+                  {
+                    g_st.spp_dev = 0;
+                  }
+
+                if ((g_st.conn_profiles & BTPROF_HFP) == 0)
                   {
                     g_st.phone_ms = 0;
                   }
@@ -786,4 +802,16 @@ int bt_volume(int level)
 {
   uint16_t a[2] = { 1, (uint16_t)(level < 0 ? 0 : level > 15 ? 15 : level) };
   return bt_send(BTOP_VOLUME, a, 2);
+}
+
+int bt_spp_connect(int dev)
+{
+  uint16_t a[2] = { (uint16_t)(dev > 0 ? dev : 1), BTPROF_SPP };
+  return bt_send(BTOP_CONN_PROF, a, 2);
+}
+
+int bt_spp_disconnect(int dev)
+{
+  uint16_t a[2] = { (uint16_t)(dev > 0 ? dev : 1), BTPROF_SPP };
+  return bt_send(BTOP_DISC_PROF, a, 2);
 }

@@ -31,7 +31,11 @@
 #define BTOP_POWER_ON     0x00  /* [L] {}                       */
 #define BTOP_POWER_OFF    0x01  /* [V] {} reply 0x101 -> "off"  */
 #define BTOP_CONNECT      0x09  /* [V] {1 << slot}; [I] connect paired slot */
+#define BTOP_CONN_PROF    0x0b  /* [V] {dev, 1 << profile} connect profile */
 #define BTOP_DISC_PROF    0x0c  /* [V] {slot+1, 1 << profile}; [I] disconnect */
+
+#define BTPROF_HFP        0x0001
+#define BTPROF_SPP        0x0020
 #define BTOP_DIAL         0x0d  /* [V] {dev, 0, number as 1 char/word, 32 words} */
 #define BTOP_CALL_END     0x0e  /* [V] {dev} hang up; while ringing it does nothing [L] */
 #define BTOP_CALL_ANSWER  0x0f  /* [V] {dev} answer (stock "Answer" button;
@@ -64,6 +68,7 @@ struct bt_state_s
   bool     link;                /* /dev/bc5 ready, /dev/btvm open */
   int      powered;             /* -1 unknown, 0 off, 1 on (reply 0x100/0x101) */
   int      dev;                 /* device index used in call ops (default 1) */
+  int      spp_dev;             /* device index holding active SPP link (0 = none) */
   int      conn_state;          /* last BTEV_CONN state, -1 unknown */
   uint16_t conn_profiles;       /* last BTEV_CONN profile mask */
   int      call;                /* 0 idle, 1 ringing, 2 dialing, 3 in call */
@@ -112,6 +117,8 @@ int  bt_reject(void);
 int  bt_end(void);
 int  bt_volume(int level);
 int  bt_mute(bool mute);
+int  bt_spp_connect(int dev);
+int  bt_spp_disconnect(int dev);
 bool bt_connected(const struct bt_state_s *st);
 
 const char *bt_id_name(uint16_t id);

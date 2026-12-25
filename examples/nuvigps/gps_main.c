@@ -23,6 +23,34 @@ static const char *g_phasename[] =
 
 static struct gnav g_snap;
 
+#ifdef CONFIG_MT3351_GPS
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <nuttx/fs/ioctl.h>
+
+/* Same layout as gps_uart_stats_s in mt3351_gps.c */
+
+static void print_uart(void)
+{
+  uint32_t s[4];
+  int fd = open("/dev/gps0", O_RDONLY);
+
+  if (fd >= 0)
+    {
+      if (ioctl(fd, _BOARDIOC(0x62), (unsigned long)(uintptr_t)s) == 0)
+        {
+          printf("  uart: %lu bytes, %lu overruns, %lu dropped, "
+                 "%lu interrupts\n", (unsigned long)s[0],
+                 (unsigned long)s[1], (unsigned long)s[2],
+                 (unsigned long)s[3]);
+        }
+
+      close(fd);
+    }
+}
+#endif
+
 int main(int argc, char *argv[])
 {
   struct gnav *n = &g_snap;
@@ -118,6 +146,10 @@ int main(int argc, char *argv[])
     {
       printf("  %s\n", n->info);
     }
+
+#ifdef CONFIG_MT3351_GPS
+  print_uart();
+#endif
 
   if (n->week >= 0)
     {
