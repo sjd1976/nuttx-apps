@@ -41,6 +41,7 @@ struct globe_out
     uint8_t vis;
     int16_t x, y;
   } sat[GNAV_NSAT];
+  uint8_t pending;                    /* orbit rings still to be computed */
   uint8_t me_vis;
   int16_t me_x, me_y;
 };

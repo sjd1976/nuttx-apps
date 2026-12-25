@@ -43,7 +43,18 @@
 #include "fwu.h"
 #include "powertest.h"
 #ifdef CONFIG_EXAMPLES_NUVIBT
+#  include "bt_vm.h"
 #  include "phone.h"
+#  include "solar.h"
+#endif
+#ifdef CONFIG_NET_SLIP
+#  include "netapp.h"
+#  include "weather.h"
+#endif
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+#  include <spawn.h>
+#  include <sys/wait.h>
+#  include "myapps.h"
 #endif
 
 #define SCR_W     480
@@ -66,7 +77,7 @@ static void snd_melody(void);
 static void snd_setvol(int v);
 static int g_volume_init = 50;          /* from the settings file */
 static volatile bool g_home_running;      /* one launcher instance */
-static char g_home_req[32];                /* tile requested by a 2nd "home X" */
+static char g_home_req[128];               /* tile requested by a 2nd "home X" */
 static volatile bool g_playing;          /* WAV player owns the audio */
 static int g_volume = 50;
 
@@ -173,8 +184,12 @@ static lv_timer_t *owned_timer(lv_obj_t *obj, lv_timer_cb_t cb,
 
 static lv_obj_t *app_screen(lv_color_t bg)
 {
-  lv_obj_t *scr = lv_obj_create(NULL);
+  lv_obj_t *scr;
 
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+  myapps_unload_plugin(g_home);
+#endif
+  scr = lv_obj_create(NULL);
   lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_bg_color(scr, bg, 0);
   lv_screen_load(scr);
@@ -185,8 +200,14 @@ static lv_obj_t *app_screen(lv_color_t bg)
 
 static void go_home_cb(lv_event_t *e)
 {
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+  myapps_unload_plugin(g_home);
+#endif
   lv_obj_add_flag(g_homebtn, LV_OBJ_FLAG_HIDDEN);
-  lv_screen_load_anim(g_home, LV_SCR_LOAD_ANIM_NONE, 0, 0, true);
+  if (lv_screen_active() != g_home)
+    {
+      lv_screen_load_anim(g_home, LV_SCR_LOAD_ANIM_NONE, 0, 0, true);
+    }
 }
 
 /****************************************************************************
@@ -2454,6 +2475,8 @@ static void fwu_btn_cb(lv_event_t *e)
  ****************************************************************************/
 
 #define SET_NAV_W   124
+#define SET_NAV_H   ((SCR_H - 46) / SET_NPAGES < 32 ? \
+                     (SCR_H - 46) / SET_NPAGES : 32)
 #define SET_X       (SET_NAV_W + 12)
 #define SET_W       (SCR_W - SET_X - 8)
 
@@ -2462,6 +2485,9 @@ enum set_page_e
   SET_DISPLAY = 0,
   SET_SOUND,
   SET_GPS,
+#ifdef CONFIG_NET_SLIP
+  SET_NETWORK,
+#endif
   SET_TOUCH,
   SET_STORAGE,
   SET_BATTERY,
@@ -2472,7 +2498,11 @@ enum set_page_e
 static const char * const g_set_names[SET_NPAGES] =
 {
   LV_SYMBOL_IMAGE " Display", LV_SYMBOL_AUDIO " Sound",
-  LV_SYMBOL_GPS " GPS & time", LV_SYMBOL_EDIT " Touch",
+  LV_SYMBOL_GPS " GPS & time",
+#ifdef CONFIG_NET_SLIP
+  LV_SYMBOL_WIFI " Network",
+#endif
+  LV_SYMBOL_EDIT " Touch",
   LV_SYMBOL_DRIVE " Storage", LV_SYMBOL_BATTERY_2 " Battery",
   LV_SYMBOL_LIST " About"
 };
@@ -3075,12 +3105,31 @@ static void set_page_about(lv_obj_t *p)
   sysinfo_tick(owned_timer(label, sysinfo_tick, 1000, label));
 }
 
+#ifdef CONFIG_NET_SLIP
+/* Internet link, SSH, clock sync (netapp.c).  In a box of its own: its
+ * timer ends when the box is deleted.
+ */
+
+static void set_page_network(lv_obj_t *p)
+{
+  lv_obj_t *box = lv_obj_create(p);
+
+  lv_obj_remove_style_all(box);
+  lv_obj_set_size(box, SET_W, SCR_H - 54);
+  lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+  netapp_build(box, SET_W);
+}
+#endif
+
 static void set_show(int page)
 {
   static void (* const build[SET_NPAGES])(lv_obj_t *) =
   {
-    set_page_display, set_page_sound, set_page_gps, set_page_touch,
-    set_page_storage, set_page_battery, set_page_about
+    set_page_display, set_page_sound, set_page_gps,
+#ifdef CONFIG_NET_SLIP
+    set_page_network,
+#endif
+    set_page_touch, set_page_storage, set_page_battery, set_page_about
   };
 
   for (int i = 0; i < SET_NPAGES; i++)
@@ -3117,8 +3166,8 @@ static void open_settings_page(int page)
       lv_obj_t *b = lv_button_create(scr);
       lv_obj_t *l = lv_label_create(b);
 
-      lv_obj_set_size(b, SET_NAV_W, 29);
-      lv_obj_set_pos(b, 6, 46 + i * 32);
+      lv_obj_set_size(b, SET_NAV_W, SET_NAV_H - 3);
+      lv_obj_set_pos(b, 6, 46 + i * SET_NAV_H);
       lv_obj_set_style_radius(b, 8, 0);
       lv_obj_set_style_shadow_width(b, 0, 0);
       lv_obj_set_style_bg_color(b, lv_color_hex(0x2a3038), 0);
@@ -3189,6 +3238,9 @@ static struct
   bool dragged;
   int lastx, lasty;
   uint32_t frames, render_us;
+  struct globe_view drawn;                /* what the canvas shows now */
+  double drawn_tow;
+  uint32_t drawn_epochs;
   lv_obj_t *bar[GPS_NBAR], *barprn[GPS_NBAR], *barval[GPS_NBAR];
   lv_obj_t *bar_hint;
   lv_obj_t *info;                         /* backend status (nuvi 1390) */
@@ -3253,6 +3305,8 @@ static uint32_t gps_satcolor(const struct gnav_sat *s)
 
 static void zoom_start(void);
 
+static void gps_update_view(const struct gnav *n);
+
 static void gps_show(int v)
 {
   if (v == 1)
@@ -3275,6 +3329,8 @@ static void gps_show(int v)
     }
 
   g_gu.cur = v;
+  g_gu.drawn.r = 0;                      /* the globe and zoom share a buffer */
+  gps_update_view(&g_gsnap);
 }
 
 static void tour_stop(void);
@@ -3440,6 +3496,19 @@ static void gps_update_pos(const struct gnav *n)
                         (unsigned long)n->fixes, f->rms, f->pdop, f->vdop);
 }
 
+/* Text and layout only for the page on screen (soft-float printf + trig) */
+
+static void gps_update_view(const struct gnav *n)
+{
+  switch (g_gu.cur)
+    {
+      case 2: gps_update_bars(n); break;
+      case 3: gps_update_sky(n);  break;
+      case 4: gps_update_pos(n);  break;
+      default: break;
+    }
+}
+
 /* ---- Auto-tour (seat-back screen style) -------------------------------- */
 
 static const struct
@@ -3590,9 +3659,7 @@ static void gps_tick(lv_timer_t *t)
       lv_label_set_text(g_gu.info, n->info);
     }
 
-  gps_update_bars(n);
-  gps_update_sky(n);
-  gps_update_pos(n);
+  gps_update_view(n);
   if (n->epochs > 0 && srch > 0)
     {
       lv_obj_add_flag(g_gu.bar_hint, LV_OBJ_FLAG_HIDDEN);
@@ -3606,8 +3673,21 @@ static void gps_tick(lv_timer_t *t)
 
 static uint16_t g_globe_buf[GLOBE_W * GLOBE_H] __attribute__((aligned(4)));
 
+/* Leave CPU time for touch, the other widgets and the GPS
+ * task (lower priority): the next frame starts no sooner than twice the
+ * time this one took to render.
+ */
+
+static void gps_pace(lv_timer_t *t, uint32_t us)
+{
+  uint32_t ms = us / 500;
+
+  lv_timer_set_period(t, ms < 50 ? 50 : ms > 400 ? 400 : ms);
+}
+
 static void globe_frame(lv_timer_t *t)
 {
+  uint32_t us;
   struct timespec a, b;
 
   if (lv_obj_has_flag(g_gu.view[0], LV_OBJ_FLAG_HIDDEN))
@@ -3624,11 +3704,28 @@ static void globe_frame(lv_timer_t *t)
         }
     }
 
+  /* Skip the frame if nothing changed.  The sun alone (it moves on every
+   * tick) is no reason to redraw.
+   */
+
+  memcpy(g_gu.drawn.sun, g_gu.gv.sun, sizeof(g_gu.gv.sun));
+  if (memcmp(&g_gu.drawn, &g_gu.gv, sizeof(g_gu.gv)) == 0 &&
+      g_gu.drawn_epochs == g_gsnap.epochs && g_gu.drawn_tow == g_gsnap.tow &&
+      !g_gu.go.pending)
+    {
+      return;                                /* paused, nothing new */
+    }
+
+  g_gu.drawn = g_gu.gv;
+  g_gu.drawn_epochs = g_gsnap.epochs;
+  g_gu.drawn_tow = g_gsnap.tow;
+
   clock_gettime(CLOCK_MONOTONIC, &a);
   globe_render(g_globe_buf, &g_gu.gv, &g_gsnap, &g_gu.go);
   clock_gettime(CLOCK_MONOTONIC, &b);
-  g_gu.render_us += (b.tv_sec - a.tv_sec) * 1000000 +
-                    (b.tv_nsec - a.tv_nsec) / 1000;
+  us = (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000;
+  gps_pace(t, us);
+  g_gu.render_us += us;
   if (++g_gu.frames == 100)
     {
       printf("home: globe render %lu us/frame\n",
@@ -3788,12 +3885,17 @@ static void zoom_frame(lv_timer_t *tm)
           v->tilt = la;
           v->r = (int)ZOOM_R1;
           v->pulse = (uint8_t)((t / 8) & 0xff);
-          gps_utc(&g_gsnap, f->tow, tb, sizeof(tb));
-          lv_label_set_text_fmt(g_gu.zline1, "%.5f%s %c   %.5f%s %c",
-                                fabs(f->lat), "\xc2\xb0", f->lat >= 0 ? 'N' : 'S',
-                                fabs(f->lon), "\xc2\xb0", f->lon >= 0 ? 'E' : 'W');
-          lv_label_set_text_fmt(g_gu.zline2, "%.0f m   %d satellites   ~%.0f m   %s",
-                                f->alt, f->nsv, f->hdop * 6.0f, tb + 11);
+          if (!g_gu.zstarted || g_gu.drawn_epochs != g_gsnap.epochs)
+            {
+              gps_utc(&g_gsnap, f->tow, tb, sizeof(tb));
+              lv_label_set_text_fmt(g_gu.zline1, "%.5f%s %c   %.5f%s %c",
+                                    fabs(f->lat), "\xc2\xb0", f->lat >= 0 ? 'N' : 'S',
+                                    fabs(f->lon), "\xc2\xb0", f->lon >= 0 ? 'E' : 'W');
+              lv_label_set_text_fmt(g_gu.zline2, "%.0f m   %d satellites   ~%.0f m   %s",
+                                    f->alt, f->nsv, f->hdop * 6.0f, tb + 11);
+              g_gu.drawn_epochs = g_gsnap.epochs;
+            }
+
           if (!g_gu.zstarted)
             {
               lv_obj_remove_flag(g_gu.zcard, LV_OBJ_FLAG_HIDDEN);
@@ -3806,11 +3908,14 @@ static void zoom_frame(lv_timer_t *tm)
   {
     static uint32_t us, nfr;
     struct timespec a, b;
+    uint32_t d;
 
     clock_gettime(CLOCK_MONOTONIC, &a);
     globe_render(g_globe_buf, v, &g_gsnap, &g_gu.zo);
     clock_gettime(CLOCK_MONOTONIC, &b);
-    us += (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000;
+    d = (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000;
+    gps_pace(tm, d);
+    us += d;
     if (++nfr == 50)
       {
         printf("home: zoom render %lu us/frame (r %d)\n",
@@ -4219,6 +4324,16 @@ static lv_obj_t *tile_button(lv_obj_t *parent, const struct tile_s *t,
 /* Apps */
 
 static void open_powertest(void);
+#ifdef CONFIG_EXAMPLES_NUVIBT
+static void open_solar(void);
+#endif
+#ifdef CONFIG_NET_SLIP
+static void open_net(void);
+static void open_weather(void);
+#endif
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+static void open_myapps(void);
+#endif
 
 static const struct tile_s g_apps[] =
 {
@@ -4226,6 +4341,15 @@ static const struct tile_s g_apps[] =
   { LV_SYMBOL_DRIVE,     "Files",       0x2a8fa0, open_files },
   { LV_SYMBOL_IMAGE,     "LVGL demo",   0x6a5ad0, open_widgets },
   { LV_SYMBOL_CHARGE,    "Power test",  0x8a7a20, open_powertest },
+#ifdef CONFIG_EXAMPLES_NUVIBT
+  { LV_SYMBOL_CHARGE,    "Solar",       0x278a52, open_solar },
+#endif
+#ifdef CONFIG_NET_SLIP
+  { LV_SYMBOL_TINT,      "Weather",     0x1a82c4, open_weather },
+#endif
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+  { LV_SYMBOL_SD_CARD,   "My Apps",     0x2d8a68, open_myapps },
+#endif
 };
 
 /* Power test (powertest.c): GPS control without the Indoor setting. */
@@ -4273,6 +4397,68 @@ static void open_phone(void)
 {
   phone_build(app_screen(lv_color_hex(0x15191d)));
 }
+
+static void open_solar(void)
+{
+  solar_build(app_screen(lv_color_hex(0x15191d)));
+}
+#endif
+#ifdef CONFIG_NET_SLIP
+static void open_net(void)
+{
+  open_settings_page(SET_NETWORK);
+}
+
+static void open_weather(void)
+{
+  weather_build(app_screen(lv_color_hex(0x102840)), g_imperial,
+                utcoff_at(time(NULL)));
+}
+#endif
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+static int plugin_get_utcoff(void)
+{
+  return utcoff_at(time(NULL));
+}
+
+static void plugin_toast(const char *msg)
+{
+  if (g_toast == NULL || msg == NULL)
+    {
+      return;
+    }
+
+  lv_label_set_text(g_toast, msg);
+  lv_obj_remove_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
+  lv_timer_t *t = lv_timer_create(toast_hide, 2000, NULL);
+  lv_timer_set_repeat_count(t, 1);
+}
+
+static void plugin_go_home(void)
+{
+  go_home_cb(NULL);
+}
+
+static lv_obj_t *plugin_app_screen(uint32_t bg_hex)
+{
+  return app_screen(lv_color_hex(bg_hex));
+}
+
+static struct nuvi_host_api_s g_plugin_host =
+{
+  NUVI_PLUGIN_ABI_VER,
+  false,
+  plugin_get_utcoff,
+  plugin_toast,
+  plugin_go_home,
+  plugin_app_screen,
+};
+
+static void open_myapps(void)
+{
+  g_plugin_host.imperial = g_imperial;
+  myapps_build(app_screen(lv_color_hex(0x15191d)), &g_plugin_host);
+}
 #endif
 
 static void open_apps(void)
@@ -4281,7 +4467,10 @@ static void open_apps(void)
   lv_obj_t *title = lv_label_create(scr);
   const int n = sizeof(g_apps) / sizeof(g_apps[0]);
   const int gap = 10;
-  const int tw = (SCR_W - (n + 1) * gap) / n;
+  const int rows = n > 4 ? 2 : 1;
+  const int cols = (n + rows - 1) / rows;
+  const int tw = (SCR_W - (cols + 1) * gap) / cols;
+  const int th = (SCR_H - 56 - (rows + 1) * gap) / rows;
 
   lv_obj_set_style_text_color(title, lv_color_white(), 0);
   lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
@@ -4290,8 +4479,11 @@ static void open_apps(void)
 
   for (int i = 0; i < n; i++)
     {
-      tile_button(scr, &g_apps[i], gap + i * (tw + gap), 56, tw,
-                  SCR_H - 56 - gap, true);
+      int r = i / cols;
+      int c = i % cols;
+
+      tile_button(scr, &g_apps[i], gap + c * (tw + gap),
+                  56 + r * (th + gap), tw, th, true);
     }
 }
 
@@ -4304,6 +4496,15 @@ static const struct tile_s g_named[] =
 #endif
 #ifdef CONFIG_EXAMPLES_NUVIBT
   { NULL, "phone",     0, open_phone },
+  { NULL, "solar",     0, open_solar },
+#endif
+#ifdef CONFIG_NET_SLIP
+  { NULL, "net",       0, open_net },
+  { NULL, "network",   0, open_net },
+  { NULL, "weather",   0, open_weather },
+#endif
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+  { NULL, "myapps",    0, open_myapps },
 #endif
   { NULL, "apps",      0, open_apps },
   { NULL, "settings",  0, open_settings },
@@ -4319,6 +4520,29 @@ static const struct tile_s g_named[] =
 
 static bool open_named(const char *name)
 {
+  /* "home" returns to the home screen (unloads any active plugin). */
+
+  if (strcasecmp(name, "home") == 0)
+    {
+      go_home_cb(NULL);
+      return true;
+    }
+
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+  if (strncasecmp(name, "plugin ", 7) == 0)
+    {
+      g_plugin_host.imperial = g_imperial;
+      myapps_launch_plugin(name + 7, &g_plugin_host);
+      return true;
+    }
+
+  if (strncasecmp(name, "run ", 4) == 0)
+    {
+      myapps_request_exec(name + 4);
+      return true;
+    }
+#endif
+
   /* "powertest" = the screen; "powertest:N" = start at once, N min/phase;
    * "powertest:stop" = stop (console; the power key does the same).
    */
@@ -4558,6 +4782,8 @@ static void blank_cb(lv_event_t *e)
   screen_on();
 }
 
+static bool g_power_init;    /* false: ignore the key presses so far */
+
 static void screen_off(void)
 {
   int fd = open("/dev/backlight", O_WRONLY);
@@ -4728,7 +4954,6 @@ static void powerkey_tick(lv_timer_t *t)
 {
   static unsigned long last_p;
   static unsigned long last_l;
-  static bool init;
   unsigned long p;
   unsigned long l;
   int pct;
@@ -4742,11 +4967,11 @@ static void powerkey_tick(lv_timer_t *t)
 
   lowbat_show(g_lowbat);
 
-  if (!init)
+  if (!g_power_init)
     {
       last_p = p;
       last_l = l;
-      init = true;
+      g_power_init = true;
       return;
     }
 
@@ -5043,6 +5268,25 @@ static void home_tick(lv_timer_t *t)
 
 #ifdef CONFIG_EXAMPLES_NUVIGPS
   dash_gps();
+#endif
+#ifdef CONFIG_NET_SLIP
+  {
+    static enum netapp_link_e was_link;
+    static int link_delay = -1;
+    enum netapp_link_e link = netapp_link();
+
+    if (link != was_link)
+      {
+        link_delay = link != NETAPP_NONE ? 2 : -1;
+      }
+    else if (link_delay > 0 && --link_delay == 0)
+      {
+        netapp_ensure_up();
+        link_delay = -1;
+      }
+
+    was_link = link;
+  }
 #endif
   dash_clock();
 
@@ -5427,24 +5671,180 @@ static void diag_beat_cb(lv_timer_t *t)
   g_last_beat = now;
 }
 
+/* Tell the kernel that the launcher is not stuck: if this stops for
+ * ALIVE_S seconds, the unit writes a crash record and restarts.
+ */
+
+#define ALIVE_S  120
+
+static void alive(void)
+{
+  static int fd = -2;
+  static uint32_t last;
+
+  if (fd == -2)
+    {
+      fd = open("/dev/crash", O_WRONLY | O_CLOEXEC);
+    }
+  else if (lv_tick_elaps(last) < 5000)
+    {
+      return;
+    }
+
+  last = lv_tick_get();
+  if (fd >= 0)
+    {
+      char s[16];
+      int n = snprintf(s, sizeof(s), "alive %d", ALIVE_S);
+
+      write(fd, s, n);
+    }
+}
+
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+/* Threads in the group of a task; 0 = the task is gone. */
+
+static int app_threads(pid_t pid)
+{
+  char path[40];
+  char line[48];
+  FILE *f;
+  int n = 0;
+
+  snprintf(path, sizeof(path), "/proc/%d/group/status", (int)pid);
+  f = fopen(path, "r");
+  if (f == NULL)
+    {
+      return kill(pid, 0) == 0 ? 1 : 0;
+    }
+
+  while (fgets(line, sizeof(line), f) != NULL)
+    {
+      if (sscanf(line, "Members: %d", &n) == 1)
+        {
+          break;
+        }
+    }
+
+  fclose(f);
+  return n;
+}
+
+/* Wait for a program from the drive.  The launcher is paused meanwhile, so
+ * the power key closes the program: SIGTERM first (it may clean up), then
+ * by force.  Not by force while it has more threads: they would go on
+ * running in memory that is freed.
+ */
+
+static void app_wait(pid_t pid, FAR int *status)
+{
+  unsigned long p0 = 0;
+  unsigned long l0 = 0;
+  unsigned long p;
+  unsigned long l;
+  uint32_t asked = 0;
+  uint32_t looked = lv_tick_get();
+  bool stop = false;
+  int pct;
+  int ext;
+  int mv;
+  bool have = power_read(&pct, &ext, &p0, &l0, &mv);
+
+  while (waitpid(pid, status, WNOHANG) == 0)
+    {
+      alive();
+      usleep(30000);
+      if (!have || lv_tick_elaps(looked) < 100)
+        {
+          continue;
+        }
+
+      looked = lv_tick_get();
+      if (!stop)
+        {
+          if (power_read(&pct, &ext, &p, &l, &mv) && (p != p0 || l != l0))
+            {
+              printf("home: power key, closing the program\n");
+              kill(pid, SIGTERM);
+              stop = true;
+              asked = looked;
+            }
+        }
+      else if (lv_tick_elaps(asked) > 700)
+        {
+          if (app_threads(pid) == 1)
+            {
+              task_delete(pid);
+            }
+
+          asked = looked;
+        }
+    }
+}
+
+/* Forget the touches and key presses that were meant for the program. */
+
+static void app_input_flush(void)
+{
+  lv_indev_t *in = NULL;
+
+  while ((in = lv_indev_get_next(in)) != NULL)
+    {
+      lv_indev_read_cb_t rd = lv_indev_get_read_cb(in);
+      lv_indev_data_t d;
+      int n = 0;
+
+      if (rd == NULL)
+        {
+          continue;
+        }
+
+      do
+        {
+          memset(&d, 0, sizeof(d));
+          rd(in, &d);
+        }
+      while (d.continue_reading && ++n < 256);
+
+      lv_indev_reset(in, NULL);
+      if (d.state == LV_INDEV_STATE_PRESSED)
+        {
+          lv_indev_wait_release(in);
+        }
+    }
+
+  g_power_init = false;
+}
+#endif
+
 int main(int argc, FAR char *argv[])
 {
   if (argc > 1 && strcmp(argv[1], "fwu") == 0)
     {
       return fwu_cli(argc, argv);              /* console: update tests */
     }
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+  if (argc > 1 && strcmp(argv[1], "b64dec") == 0)
+    {
+      return myapps_b64dec_cli(argc, argv);    /* console: binary push helper */
+    }
+#endif
 
   /* one launcher only: a second "home X" hands X to the running one */
 
   if (g_home_running)
     {
-      if (argc > 1)
+      if (argc > 2)
+        {
+          snprintf(g_home_req, sizeof(g_home_req), "%s %s", argv[1], argv[2]);
+        }
+      else if (argc > 1)
         {
           strlcpy(g_home_req, argv[1], sizeof(g_home_req));
         }
 
       printf("home: already running%s%s\n", argc > 1 ? ", opening " : "",
-             argc > 1 ? argv[1] : "");
+             argc > 1 ? g_home_req : "");
       return 0;
     }
 
@@ -5482,6 +5882,9 @@ int main(int argc, FAR char *argv[])
   snd_setvol(g_volume_init);
   build_home();
   gps_apply();                                 /* fix ready when needed */
+#ifdef CONFIG_EXAMPLES_NUVIBT
+  bt_service_start();                          /* accept pairing/calls/SPP */
+#endif
   printf("home: running\n");
 
   /* "home <tile>" opens a tile directly (for unattended screenshots). */
@@ -5513,7 +5916,13 @@ int main(int argc, FAR char *argv[])
       argc = 1;
     }
 
-  if (argc > 1)
+  if (argc > 2)
+    {
+      char req[128];
+      snprintf(req, sizeof(req), "%s %s", argv[1], argv[2]);
+      open_named(req);
+    }
+  else if (argc > 1)
     {
       open_named(argv[1]);
     }
@@ -5526,8 +5935,38 @@ int main(int argc, FAR char *argv[])
           g_home_req[0] = '\0';
         }
 
+#if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
+      {
+        char exec_path[128];
+        if (myapps_take_pending_exec(exec_path, sizeof(exec_path)))
+          {
+            char *eargv[] = { exec_path, NULL };
+            pid_t pid = -1;
+            int status = 0;
+
+            printf("home: exec %s\n", exec_path);
+            if (posix_spawn(&pid, exec_path, NULL, NULL, eargv, NULL) == 0 &&
+                pid > 0)
+              {
+                app_wait(pid, &status);
+                printf("home: %s exited (%d)\n", exec_path, status);
+              }
+            else
+              {
+                printf("home: posix_spawn(%s) failed: %d\n", exec_path, errno);
+                plugin_toast("ELF launch failed");
+              }
+
+            app_input_flush();
+            lv_obj_invalidate(lv_screen_active());
+            g_last_beat = lv_tick_get();
+          }
+      }
+#endif
+
       uint32_t idle = lv_timer_handler();
 
+      alive();
       usleep((idle ? idle : 1) * 1000);
     }
 

@@ -12,6 +12,10 @@
  * Earth is then a shift of the map column - one lookup per pixel.  The
  * table is rebuilt only when the tilt changes.  Orbit radii are compressed
  * (true GPS orbits are 4.2 Earth radii).
+ *
+ * No FPU on either unit: everything that runs per point and per frame is
+ * Q14 integer maths.  The orbit maths (double, costly) runs only when its
+ * input changes, and at most one orbit ring is computed per frame.
  ****************************************************************************/
 
 #include <nuttx/config.h>
@@ -52,12 +56,22 @@ static uint16_t g_stars[GLOBE_MAXW * GLOBE_MAXH];
 static int g_stars_w, g_stars_h;
 
 /* orbit rings, cached per PRN (inertial ring expressed in the ECEF frame of
- * the time it was computed)
+ * the time it was computed), display radius (compressed), Q14
  */
 
-static float g_orb[GNAV_NSAT][NORB][3];
+static int16_t g_orb[GNAV_NSAT][NORB][3];
 static double g_orb_tow[GNAV_NSAT];
-static double g_orb_toe[GNAV_NSAT];
+static double g_orb_toe[GNAV_NSAT];               /* 0 = no ring yet */
+
+/* satellite positions (ECEF, m), recomputed when the time or orbit changes */
+
+static struct
+{
+  const struct gnav_eph *e;
+  double id, tow, pos[3];
+} g_sv[GNAV_NSAT];
+
+static int16_t g_cos[360];                        /* Q14, per degree */
 
 static uint16_t shade565(uint16_t c, int s)        /* s 0..256 */
 {
@@ -103,6 +117,55 @@ static void build_stars(int w, int h)
   g_stars_h = h;
 }
 
+/* NuttX's libm asinf (and atanf/atan2f, which call it) iterates sinf/cosf:
+ * over 10k instructions per call without an FPU.  Polynomial instead
+ * (Abramowitz & Stegun 4.4.49, error < 1e-6 in single precision).
+ */
+
+static float atan2_fast(float y, float x)
+{
+  static const float k[8] =
+  {
+    0.0028662257f, -0.0161657367f, 0.0429096138f, -0.0752896400f,
+    0.1065626393f, -0.1420889944f, 0.1999355085f, -0.3333314528f
+  };
+
+  float ay = fabsf(y), ax = fabsf(x), q, q2, a = 0;
+  int i;
+
+  if (ax == 0 && ay == 0)
+    {
+      return 0;
+    }
+
+  q = ay > ax ? ax / ay : ay / ax;
+  q2 = q * q;
+  for (i = 0; i < 8; i++)
+    {
+      a = (a + k[i]) * q2;
+    }
+
+  a = a * q + q;
+  if (ay > ax)
+    {
+      a = (float)M_PI_2 - a;
+    }
+
+  if (x < 0)
+    {
+      a = (float)M_PI - a;
+    }
+
+  return y < 0 ? -a : a;
+}
+
+static float asin_fast(float x)
+{
+  float c = 1.0f - x * x;
+
+  return atan2_fast(x, c > 0 ? sqrtf(c) : 0);
+}
+
 static void build_table(const struct globe_view *v)
 {
   float st = sinf(v->tilt * (float)M_PI / 180.0f);
@@ -126,8 +189,8 @@ static void build_table(const struct globe_view *v)
           wx = x;
           wy = y * ct + z * st;
           wz = -y * st + z * ct;
-          lat = asinf(wy);
-          lon = atan2f(wx, wz);
+          lat = asin_fast(wy);
+          lon = atan2_fast(wx, wz);
           u = (int)((lon / (2 * (float)M_PI) + 0.5f) * TEX_W) & (TEX_W - 1);
           vv = (int)((0.5f - lat / (float)M_PI) * TEX_H);
           if (vv > TEX_H - 1)
@@ -237,7 +300,7 @@ static void build_luts(void)
   for (i = 0; i <= 1024; i++)
     {
       g_sqrt[i] = (uint16_t)(sqrtf(1.0f - i / 1024.0f) * Q);
-      g_atan[i] = (uint16_t)(atanf(i / 1024.0f) * (TEX_W / (2 * (float)M_PI)) *
+      g_atan[i] = (uint16_t)(atan2_fast(i, 1024.0f) * (TEX_W / (2 * (float)M_PI)) *
                              16.0f + 0.5f);
     }
 
@@ -245,7 +308,7 @@ static void build_luts(void)
     {
       float wy = (i - 1024) / 1024.0f;
       {
-        float vf = ((0.5f - asinf(wy) / (float)M_PI) * TEX_H - 0.5f) * 16.0f;
+        float vf = ((0.5f - asin_fast(wy) / (float)M_PI) * TEX_H - 0.5f) * 16.0f;
         g_asinv16[i] = (uint16_t)(vf < 0 ? 0 : vf > (TEX_H - 1) * 16 ?
                                   (TEX_H - 1) * 16 : vf);
       }
@@ -494,6 +557,31 @@ static void earth_fast(uint16_t *fb, const struct globe_view *v)
 
 static float g_cl, g_sl, g_ct, g_st;
 
+static int q14(float f)
+{
+  return (int)(f * 16384.0f + (f < 0 ? -0.5f : 0.5f));
+}
+
+static int sin_deg(int i)
+{
+  return g_cos[(i + 270) % 360];
+}
+
+/* Rotation ECEF -> view as a Q14 matrix, for longitude (cos, sin) cl, sl */
+
+static void view_matrix(int m[3][3], float cl, float sl)
+{
+  m[0][0] = q14(-sl);
+  m[0][1] = q14(cl);
+  m[0][2] = 0;
+  m[1][0] = q14(-cl * g_st);
+  m[1][1] = q14(-sl * g_st);
+  m[1][2] = q14(g_ct);
+  m[2][0] = q14(cl * g_ct);
+  m[2][1] = q14(sl * g_ct);
+  m[2][2] = q14(g_st);
+}
+
 static void view_trig(const struct globe_view *v)
 {
   float l0 = v->lon0 * (float)M_PI / 180.0f;
@@ -601,6 +689,24 @@ static void line(uint16_t *fb, const struct globe_view *v, int x0, int y0,
     }
 }
 
+static double orbit_id(const struct gnav_eph *e)   /* eph vs almanac, new eph */
+{
+  return e->toe + e->sqrta;
+}
+
+static const double *sv_pos(int prn, const struct gnav_eph *e, double tow)
+{
+  if (g_sv[prn].e != e || g_sv[prn].id != orbit_id(e) || g_sv[prn].tow != tow)
+    {
+      gnav_sv_pos(e, tow, g_sv[prn].pos);
+      g_sv[prn].e = e;
+      g_sv[prn].id = orbit_id(e);
+      g_sv[prn].tow = tow;
+    }
+
+  return g_sv[prn].pos;
+}
+
 static void orbit_ring(int prn, const struct gnav_eph *e, double tow)
 {
   /* one revolution (11 h 58 min) sampled, with the Earth's rotation during
@@ -613,15 +719,19 @@ static void orbit_ring(int prn, const struct gnav_eph *e, double tow)
   for (k = 0; k < NORB; k++)
     {
       double dt = period * k / NORB, p[3], th = 7.2921151467e-5 * dt;
+      double c = cos(th), s = sin(th), rr, f;
 
       gnav_sv_pos(e, tow + dt, p);
-      g_orb[prn][k][0] = (float)((p[0] * cos(th) - p[1] * sin(th)) / RE_M);
-      g_orb[prn][k][1] = (float)((p[0] * sin(th) + p[1] * cos(th)) / RE_M);
-      g_orb[prn][k][2] = (float)(p[2] / RE_M);
+      rr = sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) / RE_M;
+      f = 1.0 + ORBIT_K * (rr - 1.0);
+      f = (f < 1.9 ? f : 1.9) / (rr * RE_M);       /* 1.9: fits in Q14 */
+      g_orb[prn][k][0] = (int16_t)q14((float)((p[0] * c - p[1] * s) * f));
+      g_orb[prn][k][1] = (int16_t)q14((float)((p[0] * s + p[1] * c) * f));
+      g_orb[prn][k][2] = (int16_t)q14((float)(p[2] * f));
     }
 
   g_orb_tow[prn] = tow;
-  g_orb_toe[prn] = e->toe + e->sqrta;          /* identifies eph vs almanac */
+  g_orb_toe[prn] = orbit_id(e);
 }
 
 /* Best known orbit: broadcast ephemeris, else the almanac */
@@ -667,12 +777,15 @@ static void range_rings(uint16_t *fb, const struct globe_view *v,
 {
   const double *me = n->last_good.ecef;
   double rp = sqrt(me[0] * me[0] + me[1] * me[1] + me[2] * me[2]);
-  int p, k = 0, i;
+  int p, k = 0, i, j, vm[3][3];
 
+  view_matrix(vm, g_cl, g_sl);
   for (p = 1; p < GNAV_NSAT; p++)
     {
       const struct gnav_sat *s = &n->sat[p];
-      double sp[3], rs, rho, ct, st, u[3], e1[3], e2[3], d;
+      const double *sp;
+      double rs, rho, ct, st, u[3], e1[3], e2[3], d;
+      int a[3], b[3], c[3];
       uint16_t col;
 
       if (!s->used || !s->eph.valid)
@@ -680,7 +793,7 @@ static void range_rings(uint16_t *fb, const struct globe_view *v,
           continue;
         }
 
-      gnav_sv_pos(&s->eph, n->tow, sp);
+      sp = sv_pos(p, &s->eph, n->tow);
       rs = sqrt(sp[0] * sp[0] + sp[1] * sp[1] + sp[2] * sp[2]);
       rho = sqrt((sp[0] - me[0]) * (sp[0] - me[0]) +
                  (sp[1] - me[1]) * (sp[1] - me[1]) +
@@ -708,23 +821,35 @@ static void range_rings(uint16_t *fb, const struct globe_view *v,
       e2[1] = u[2] * e1[0] - u[0] * e1[2];
       e2[2] = u[0] * e1[1] - u[1] * e1[0];
 
+      /* circle = a + b cos + c sin, in view coordinates */
+
+      ct *= rp / RE_M;
+      st *= rp / RE_M;
+      for (j = 0; j < 3; j++)
+        {
+          a[j] = (vm[j][0] * q14((float)(ct * u[0])) +
+                  vm[j][1] * q14((float)(ct * u[1])) +
+                  vm[j][2] * q14((float)(ct * u[2]))) >> 14;
+          b[j] = (vm[j][0] * q14((float)(st * e1[0])) +
+                  vm[j][1] * q14((float)(st * e1[1])) +
+                  vm[j][2] * q14((float)(st * e1[2]))) >> 14;
+          c[j] = (vm[j][0] * q14((float)(st * e2[0])) +
+                  vm[j][1] * q14((float)(st * e2[1])) +
+                  vm[j][2] * q14((float)(st * e2[2]))) >> 14;
+        }
+
       col = g_ringcol[k++ & 7];
       for (i = 0; i < 360; i++)
         {
-          float a = i * (float)M_PI / 180.0f, ca = cosf(a), sa = sinf(a);
-          float q[3], sx, sy;
-          int j;
+          int ca = g_cos[i], sa = sin_deg(i);
 
-          for (j = 0; j < 3; j++)
+          if (a[2] + ((b[2] * ca + c[2] * sa) >> 14) > 0)
             {
-              q[j] = (float)(rp / RE_M) *
-                     ((float)ct * (float)u[j] +
-                      (float)st * (ca * (float)e1[j] + sa * (float)e2[j]));
-            }
+              int x = a[0] + ((b[0] * ca + c[0] * sa) >> 14);
+              int y = a[1] + ((b[1] * ca + c[1] * sa) >> 14);
 
-          if (projectf(v, q[0], q[1], q[2], &sx, &sy, 0) > 0)
-            {
-              plot(fb, v, (int)sx, (int)sy, col);
+              plot(fb, v, v->cx + ((x * v->r) >> 14),
+                   v->cy + ((-y * v->r) >> 14), col);
             }
         }
     }
@@ -740,6 +865,10 @@ void globe_render(uint16_t *fb, const struct globe_view *v,
   if (g_stars_w != v->w || g_stars_h != v->h)
     {
       build_stars(v->w, v->h);
+      for (i = 0; i < 360; i++)
+        {
+          g_cos[i] = (int16_t)q14(cosf(i * (float)M_PI / 180.0f));
+        }
     }
 
   if (!v->pixmode &&
@@ -771,22 +900,32 @@ void globe_render(uint16_t *fb, const struct globe_view *v,
 
   /* orbits behind the Earth, then the Earth, then everything in front */
 
+  out->pending = 0;
   for (p = 1; p < GNAV_NSAT; p++)
     {
       const struct gnav_sat *s = &n->sat[p];
       const struct gnav_eph *e = orbit_of(s);
 
       out->sat[p].vis = 0;
-      if (!shown(v, s))
+      if (!shown(v, s) || v->pixmode)
         {
           continue;
         }
 
-      if (g_orb_toe[p] != e->toe + e->sqrta || fabs(n->tow - g_orb_tow[p]) > 120)
+      if (g_orb_toe[p] != orbit_id(e) || fabs(n->tow - g_orb_tow[p]) > 120)
         {
-          orbit_ring(p, e, n->tow);
+          /* one ring is thousands of double sin/cos: one per frame, the
+           * others keep their old ring (or none) until their turn
+           */
+
+          if (out->pending++ == 0)
+            {
+              orbit_ring(p, e, n->tow);
+            }
         }
     }
+
+  out->pending = out->pending > 1;
 
   /* project every orbit point once: behind-the-Earth points now, the rest
    * after the Earth is drawn
@@ -800,9 +939,10 @@ void globe_render(uint16_t *fb, const struct globe_view *v,
     {
       const struct gnav_sat *s = &n->sat[p];
       float th, c, sn;
+      int m[3][3];
       uint16_t col;
 
-      if (!shown(v, s) || v->pixmode)
+      if (!shown(v, s) || v->pixmode || g_orb_toe[p] == 0)
         {
           continue;
         }
@@ -810,19 +950,22 @@ void globe_render(uint16_t *fb, const struct globe_view *v,
       th = (float)(-7.2921151467e-5 * (n->tow - g_orb_tow[p]));
       c = cosf(th);
       sn = sinf(th);
+      view_matrix(m, g_cl * c + g_sl * sn, g_sl * c - g_cl * sn);
       col = s->used ? 0x2b29 : s->tracked ? 0x4a44 : 0x2965;
       for (i = 0; i < NORB; i++)
         {
-          const float *o = g_orb[p][i];
-          float sx, sy, z;
+          const int16_t *o = g_orb[p][i];
+          int X = (o[0] * m[0][0] + o[1] * m[0][1]) >> 14;
+          int Y = (o[0] * m[1][0] + o[1] * m[1][1] + o[2] * m[1][2]) >> 14;
+          int Z = o[0] * m[2][0] + o[1] * m[2][1] + o[2] * m[2][2];
+          int sx = v->cx + ((X * v->r) >> 14);
+          int sy = v->cy + ((-Y * v->r) >> 14);
 
-          z = projectf(v, o[0] * c - o[1] * sn, o[0] * sn + o[1] * c, o[2],
-                       &sx, &sy, 1);
-          if (z < 0)
+          if (Z < 0)
             {
-              if (!hidden(v, sx, sy, z))
+              if ((uint32_t)(X * X) + (uint32_t)(Y * Y) >= 1u << 28)
                 {
-                  plot(fb, v, (int)sx, (int)sy, col);
+                  plot(fb, v, sx, sy, col);        /* not behind the disc */
                 }
             }
           else
@@ -880,7 +1023,6 @@ void globe_render(uint16_t *fb, const struct globe_view *v,
       for (p = 1; p < GNAV_NSAT && mz > 0 && v->show_tracked; p++)
         {
           const struct gnav_sat *s = &n->sat[p];
-          double sp[3];
           float sx, sy, z;
 
           if (!s->used)
@@ -888,8 +1030,7 @@ void globe_render(uint16_t *fb, const struct globe_view *v,
               continue;
             }
 
-          gnav_sv_pos(&s->eph, n->tow, sp);
-          z = project(v, sp, &sx, &sy, 1);
+          z = project(v, sv_pos(p, &s->eph, n->tow), &sx, &sy, 1);
           if (!hidden(v, sx, sy, z))
             {
               line(fb, v, (int)mx, (int)my, (int)sx, (int)sy, 0x2c6a, 1);
@@ -902,11 +1043,10 @@ void globe_render(uint16_t *fb, const struct globe_view *v,
             {
               int pr = 5 + v->pulse / 12;            /* expanding ring */
               int k;
-              for (k = 0; k < 90; k++)
+              for (k = 0; k < 360; k += 4)
                 {
-                  float a = k * 4 * (float)M_PI / 180.0f;
-                  plot(fb, v, (int)mx + (int)(pr * cosf(a)),
-                       (int)my + (int)(pr * sinf(a)), 0xfbef);
+                  plot(fb, v, (int)mx + pr * g_cos[k] / 16384,
+                       (int)my + pr * sin_deg(k) / 16384, 0xfbef);
                 }
             }
 
@@ -920,7 +1060,6 @@ void globe_render(uint16_t *fb, const struct globe_view *v,
   for (p = 1; p < GNAV_NSAT; p++)
     {
       const struct gnav_sat *s = &n->sat[p];
-      double sp[3];
       float sx, sy, z;
 
       if (!shown(v, s))
@@ -928,8 +1067,7 @@ void globe_render(uint16_t *fb, const struct globe_view *v,
           continue;
         }
 
-      gnav_sv_pos(orbit_of(s), n->tow, sp);
-      z = project(v, sp, &sx, &sy, 1);
+      z = project(v, sv_pos(p, orbit_of(s), n->tow), &sx, &sy, 1);
       if (hidden(v, sx, sy, z))
         {
           continue;
