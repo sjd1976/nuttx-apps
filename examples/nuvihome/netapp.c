@@ -40,7 +40,9 @@
 #ifdef CONFIG_EXAMPLES_NUVIBT
 #  include "bt_vm.h"
 #endif
+#include "nuvi_paths.h"
 #include "netapp.h"
+#include "ui_font.h"
 
 #define NET_IP_LOCAL   "10.0.0.2"           /* phone over Bluetooth */
 #define NET_IP_GW      "10.0.0.1"
@@ -53,7 +55,7 @@
 #else                                  /* nuvi 52: no Bluetooth */
 #  define USB_IF       "sl0"
 #endif
-#define PASSWD_PATH    "/mnt/garmin/.passwd"
+#define PASSWD_PATH  NUVI_DRIVE "/.passwd"
 #define NTP_EPOCH_OFF  2208988800ULL
 
 #ifdef CONFIG_NETUTILS_DROPBEAR
@@ -482,7 +484,11 @@ static void refresh_ui(void)
   if (up)
     {
       lv_label_set_text(g_ui.sl0_val, if_is_up(USB_IF) ?
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX                 /* narrow screen */
+                        "USB " USB_IP_LOCAL :
+#else
                         "UP  USB  " USB_IP_LOCAL " -> " USB_IP_GW :
+#endif
                         "UP  BT  " NET_IP_LOCAL " -> " NET_IP_GW);
       lv_obj_set_style_text_color(g_ui.sl0_val, lv_color_hex(0x4ad67a), 0);
       lv_label_set_text(g_ui.sl0_lbl, "Disable");
@@ -537,11 +543,16 @@ static void refresh_ui(void)
     }
   else
     {
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX
+      lv_label_set_text_fmt(g_ui.clk_val, "%02d:%02d:%02d UTC",
+                            tm.tm_hour, tm.tm_min, tm.tm_sec);
+#else
       lv_label_set_text_fmt(g_ui.clk_val,
                             "%04d-%02d-%02d %02d:%02d:%02d UTC%s",
                             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                             tm.tm_hour, tm.tm_min, tm.tm_sec,
                             synced ? "  (NTP)" : "");
+#endif
       lv_obj_set_style_text_color(g_ui.clk_val,
                                   synced ? lv_color_hex(0x4ad67a)
                                          : lv_color_white(), 0);
@@ -693,13 +704,13 @@ static lv_obj_t *make_row(lv_obj_t *parent, int w, int y, const char *heading,
   lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
 
   hl = lv_label_create(c);
-  lv_obj_set_style_text_font(hl, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(hl, &UI_FONT_14, 0);
   lv_obj_set_style_text_color(hl, lv_color_hex(0x8a96a3), 0);
   lv_obj_set_pos(hl, 10, 4);
   lv_label_set_text(hl, heading);
 
   vl = lv_label_create(c);
-  lv_obj_set_style_text_font(vl, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(vl, &UI_FONT_16, 0);
   lv_obj_set_style_text_color(vl, lv_color_white(), 0);
   lv_obj_set_pos(vl, 10, 23);
   lv_obj_set_width(vl, btn_txt != NULL ? w - 118 : w - 20);
@@ -717,7 +728,7 @@ static lv_obj_t *make_row(lv_obj_t *parent, int w, int y, const char *heading,
       lv_obj_set_style_radius(b, 8, 0);
       lv_obj_set_style_shadow_width(b, 0, 0);
       lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
-      lv_obj_set_style_text_font(bl, &lv_font_montserrat_14, 0);
+      lv_obj_set_style_text_font(bl, &UI_FONT_14, 0);
       lv_label_set_text(bl, btn_txt);
       lv_obj_center(bl);
       if (btn_out != NULL)
@@ -760,13 +771,13 @@ void netapp_build(lv_obj_t *scr, int w)
            "Sync Time", sync_cb, &g_ui.clk_btn, NULL);
 
   g_ui.spp_val = lv_label_create(scr);
-  lv_obj_set_style_text_font(g_ui.spp_val, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(g_ui.spp_val, &UI_FONT_14, 0);
   lv_obj_set_style_text_color(g_ui.spp_val, lv_color_hex(0x9aa4ae), 0);
   lv_obj_set_pos(g_ui.spp_val, 2, y + 52);
   lv_obj_set_width(g_ui.spp_val, w - 4);
 
   g_ui.msg_l = lv_label_create(scr);
-  lv_obj_set_style_text_font(g_ui.msg_l, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(g_ui.msg_l, &UI_FONT_14, 0);
   lv_obj_set_style_text_color(g_ui.msg_l, lv_color_hex(0x70b0f0), 0);
   lv_obj_set_pos(g_ui.msg_l, 2, y + 90);
   lv_obj_set_width(g_ui.msg_l, w - 4);

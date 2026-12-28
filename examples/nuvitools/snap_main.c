@@ -1,5 +1,5 @@
 /* snap: screenshot of the visible framebuffer to the console.
- * Output: "SNAP 480 272", then one line per screen row
+ * Output: "SNAP <width> <height>", then one line per screen row
  *   "<row>:<base64 of the row's RLE>", then "SNAPEND".
  * RLE (per row, so a lost line only blanks one row): control byte c;
  * c & 0x80 -> run of (c & 0x7f) copies of the next pixel, else c literal
@@ -7,13 +7,23 @@
  */
 
 #include <nuttx/config.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 
-#define W 480
-#define H 272
+#include <nuttx/video/fb.h>
+
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX
+#  define W 320
+#  define H 240
+#else
+#  define W 480
+#  define H 272
+#endif
 
 static const char g_b64[] =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -87,6 +97,17 @@ static int b64(const uint8_t *in, int n, char *out)
 
 int main(int argc, char *argv[])
 {
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX
+  /* What the panel shows: 32-byte palette, then portrait-scanned pixels */
+
+  static uint16_t row[W];
+  const volatile uint16_t *dma = (const volatile uint16_t *)0xfffee3c8;
+  const volatile uint16_t *fb =
+    (const volatile uint16_t *)(uintptr_t)
+    ((dma[0] | (uint32_t)dma[1] << 16) + 32);
+  uint32_t total = 0;
+  bool land = (*(const volatile uint32_t *)0xfffec004 & 0x3ff) == W - 1;
+#elif defined(CONFIG_ARCH_CHIP_MT3351)
   const volatile uint16_t *fb =
     (const volatile uint16_t *)(uintptr_t)*(volatile uint32_t *)0x80130020;
   uint32_t total = 0;
@@ -95,11 +116,44 @@ int main(int argc, char *argv[])
     {
       fb = (const volatile uint16_t *)0x11d40000;
     }
+#else
+  /* Ask the driver: register addresses differ from chip to chip */
+
+  struct fb_planeinfo_s pi;
+  const volatile uint16_t *fb;
+  uint32_t total = 0;
+  int fd = open("/dev/fb0", O_RDWR);
+
+  memset(&pi, 0, sizeof(pi));
+  if (fd < 0 || ioctl(fd, FBIOGET_PLANEINFO, (unsigned long)&pi) < 0 ||
+      pi.fbmem == NULL || pi.stride != W * 2)
+    {
+      printf("snap: no usable framebuffer\n");
+      if (fd >= 0)
+        {
+          close(fd);
+        }
+
+      return 1;
+    }
+
+  close(fd);
+  fb = (const volatile uint16_t *)pi.fbmem;
+#endif
 
   printf("SNAP %d %d\n", W, H);
   for (int y = 0; y < H; y++)
     {
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX
+      for (int x = 0; x < W; x++)
+        {
+          row[x] = land ? fb[y * W + x] : fb[x * H + y];
+        }
+
+      int n = rle_row(row);
+#else
       int n = rle_row(fb + y * W);
+#endif
       int t = b64(g_raw, n, g_txt);
 
       printf("%d:%s\n", y, g_txt);

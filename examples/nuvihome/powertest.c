@@ -51,9 +51,11 @@
 
 #include <lvgl/lvgl.h>
 
+#include "nuvi_paths.h"
 #include "powertest.h"
+#include "ui_font.h"
 
-#define LOG_PATH     "/mnt/garmin/powerlog.txt"
+#define LOG_PATH     NUVI_DRIVE "/powerlog.txt"
 #define TICK_MS      5000
 #define LOG_TICKS    6                          /* one log line per 30 s */
 #define WARMUP_S     120
@@ -439,7 +441,7 @@ static void start(int phase_min)
   lv_obj_add_flag(g_pt.overlay, LV_OBJ_FLAG_CLICKABLE);   /* swallow taps */
   g_pt.status = lv_label_create(g_pt.overlay);
   lv_obj_set_style_text_color(g_pt.status, lv_color_hex(0xd8e0e8), 0);
-  lv_obj_set_style_text_font(g_pt.status, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(g_pt.status, &UI_FONT_16, 0);
   lv_obj_set_width(g_pt.status, LV_PCT(95));
   lv_obj_center(g_pt.status);
 
@@ -480,14 +482,15 @@ void powertest_build(lv_obj_t *scr, const struct powertest_ops_s *ops,
   lv_obj_add_event_cb(scr, screen_del_cb, LV_EVENT_DELETE, NULL);
 
   lv_obj_set_style_text_color(title, lv_color_white(), 0);
-  lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
+  lv_obj_set_style_text_font(title, &UI_FONT_24, 0);
   lv_label_set_text(title, LV_SYMBOL_CHARGE " Power test");
   lv_obj_set_pos(title, 12, 10);
 
   g_pt.info = lv_label_create(scr);
   lv_obj_set_style_text_color(g_pt.info, lv_color_hex(0xc0c8d0), 0);
-  lv_obj_set_style_text_font(g_pt.info, &lv_font_montserrat_14, 0);
-  lv_obj_set_width(g_pt.info, 456);
+  lv_obj_set_style_text_font(g_pt.info, &UI_FONT_14, 0);
+  lv_obj_set_width(g_pt.info,
+                   lv_display_get_horizontal_resolution(NULL) - 24);
   lv_obj_set_pos(g_pt.info, 12, 48);
   lv_label_set_text(g_pt.info,
                     "Measures how much power each feature uses, from how "

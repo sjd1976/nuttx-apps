@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <nuttx/audio/audio.h>
 #include <unistd.h>
+#include <nuttx/audio/nuvi_pcm.h>
 
 #include "bt_vm.h"
 
@@ -385,7 +386,6 @@ static void pairing_reply(const struct bt_msg_s *m)
  * sounds off (sta206x_pcm.c PCMIOC_CALL); back to mode 5 when idle.
  */
 
-#define PCMIOC_CALL  _AUDIOIOC(0x73)
 
 /* Mic: op 0x18 {0} = mic on, {1} = mute (the stock call screen's mute
  * toggle).  Sent whenever the call audio is switched on, like the stock

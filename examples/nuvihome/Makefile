@@ -6,15 +6,25 @@ STACKSIZE = $(CONFIG_EXAMPLES_NUVIHOME_STACKSIZE)
 MODULE    = $(CONFIG_EXAMPLES_NUVIHOME)
 
 MAINSRC = nuvihome_main.c
-CSRCS   = globe.c fwu.c powertest.c
+CSRCS   = powertest.c
+ifneq ($(CONFIG_ARCH_CHIP_OMAP16XX),y)
+CSRCS  += fwu.c
+endif
+ifneq ($(CONFIG_EXAMPLES_NUVIGPS),)
+CSRCS  += globe.c
 ASRCS   = globe_tex.S
+endif
 CFLAGS += -I$(APPDIR)/examples/nuvigps
 ifneq ($(CONFIG_EXAMPLES_NUVIBT),)
 CSRCS  += phone.c solar.c
 CFLAGS += -I$(APPDIR)/examples/nuvibt
 endif
 ifneq ($(CONFIG_NET_SLIP),)
-CSRCS  += netapp.c weather.c
+CSRCS  += netapp.c weather.c webcams.c
+endif
+ifneq ($(CONFIG_AUDIOUTILS_LIBMAD),)
+CSRCS  += mp3play.c
+CFLAGS += -I$(APPDIR)/audioutils/libmad/libmad
 endif
 ifneq ($(CONFIG_ELF)$(CONFIG_LIBC_DLFCN),)
 CSRCS  += myapps.c

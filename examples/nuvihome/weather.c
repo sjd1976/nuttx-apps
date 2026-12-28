@@ -8,7 +8,7 @@
  *   - Dynamic day/night/condition sky palette
  *   - Custom vector LVGL weather icons (hero + 5-day strip)
  *   - Instant F / C unit toggle, auto-enables sl0, triggers SNTP sync
- *   - Locations: optional /mnt/garmin/weather.cfg (Name,lat,lon),
+ *   - Locations: optional weather.cfg on the drive or SD card (Name,lat,lon),
  *     live GPS fix when valid (never logged), and generic world presets
  ****************************************************************************/
 
@@ -31,9 +31,17 @@
 #  include "nuvigps.h"
 #endif
 #include "netapp.h"
+#include "nuvi_paths.h"
+#include "ui_font.h"
 #include "weather.h"
 
-#define WX_CFG_PATH   "/mnt/garmin/weather.cfg"
+#define WX_CFG_PATH  NUVI_DRIVE "/weather.cfg"
+
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX                 /* 320x240 */
+#  define WX(small, large) (small)
+#else
+#  define WX(small, large) (large)
+#endif
 #define WX_MAX_LOCS   18
 #define WX_DAYS       5
 #define WX_RETRY_SEC  20     /* after a failed fetch, screen open */
@@ -136,7 +144,7 @@ static void load_locations(void)
 {
   int n = 0;
 
-  /* 1. Custom cities from /mnt/garmin/weather.cfg: "Name,lat,lon" */
+  /* 1. Custom cities from weather.cfg: "Name,lat,lon" */
 
   FILE *f = fopen(WX_CFG_PATH, "r");
   if (f != NULL)
@@ -1029,7 +1037,7 @@ static void render_ui(bool force)
       draw_wx_icon(g_ui.icon_box, 1, true, true, hero_c);
       lv_label_set_text(g_ui.temp_l, "--");
       lv_label_set_text(g_ui.cond_l, busy ? "Loading..." : "No Data");
-      lv_label_set_text(g_ui.sub_l, "Tap refresh to load");
+      lv_label_set_text(g_ui.sub_l, WX("Tap refresh", "Tap refresh to load"));
       lv_label_set_text(g_ui.wind_l, "--");
       lv_label_set_text(g_ui.hum_l, "--%");
       lv_label_set_text(g_ui.pres_l, "--");
@@ -1059,7 +1067,7 @@ static void render_ui(bool force)
     {
       int mph = (int)((d.wind_kmh10 * 0.621371) / 10.0 + 0.5);
       int inhg100 = (int)(d.press_hpa10 * 0.2953 + 0.5);
-      lv_label_set_text_fmt(g_ui.wind_l, "%d mph %s",
+      lv_label_set_text_fmt(g_ui.wind_l, WX("%dmph %s", "%d mph %s"),
                             mph, wind_compass(d.wind_deg));
       lv_label_set_text_fmt(g_ui.pres_l, "%d.%02d inHg",
                             inhg100 / 100, inhg100 % 100);
@@ -1067,7 +1075,7 @@ static void render_ui(bool force)
   else
     {
       int kmh = (d.wind_kmh10 + 5) / 10;
-      lv_label_set_text_fmt(g_ui.wind_l, "%d km/h %s",
+      lv_label_set_text_fmt(g_ui.wind_l, WX("%dkm/h %s", "%d km/h %s"),
                             kmh, wind_compass(d.wind_deg));
       lv_label_set_text_fmt(g_ui.pres_l, "%d hPa",
                             (d.press_hpa10 + 5) / 10);
@@ -1201,7 +1209,7 @@ static lv_obj_t *make_btn(lv_obj_t *p, int x, int y, int w, int h,
   lv_obj_set_style_shadow_width(b, 0, 0);
   lv_obj_set_style_pad_all(b, 0, 0);
   lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(l, &UI_FONT_16, 0);
   lv_obj_set_style_text_color(l, lv_color_white(), 0);
   lv_label_set_text(l, txt);
   lv_obj_center(l);
@@ -1218,15 +1226,15 @@ static lv_obj_t *make_stat(lv_obj_t *p, int y, const char *heading)
   lv_obj_t *hl = lv_label_create(p);
   lv_obj_t *vl = lv_label_create(p);
 
-  lv_obj_set_style_text_font(hl, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(hl, &UI_FONT_14, 0);
   lv_obj_set_style_text_color(hl, lv_color_hex(0x90a8c0), 0);
-  lv_obj_set_pos(hl, 286, y);
+  lv_obj_set_pos(hl, WX(204, 286), y);
   lv_label_set_text(hl, heading);
 
-  lv_obj_set_style_text_font(vl, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(vl, &UI_FONT_14, 0);
   lv_obj_set_style_text_color(vl, lv_color_white(), 0);
-  lv_obj_set_pos(vl, 356, y);
-  lv_obj_set_width(vl, 100);
+  lv_obj_set_pos(vl, WX(238, 356), y);
+  lv_obj_set_width(vl, WX(72, 100));
   lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_RIGHT, 0);
   lv_label_set_text(vl, "--");
   return vl;
@@ -1255,27 +1263,27 @@ void weather_build(lv_obj_t *scr, bool imperial_default, int utcoff_min)
 
   load_locations();
 
-  /* Top bar (y=6..36, stops at x=404 to clear the global Home button) */
+  /* Top bar (y=6..36, stops at x=404 (small: 248) to clear the global Home button) */
 
-  make_btn(scr, 8, 6, 32, 32, LV_SYMBOL_LEFT, prev_cb, NULL);
+  make_btn(scr, WX(4, 8), 6, WX(28, 32), 32, LV_SYMBOL_LEFT, prev_cb, NULL);
 
   g_ui.city_l = lv_label_create(scr);
-  lv_obj_set_style_text_font(g_ui.city_l, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(g_ui.city_l, &UI_FONT_20, 0);
   lv_obj_set_style_text_color(g_ui.city_l, lv_color_white(), 0);
-  lv_obj_set_pos(g_ui.city_l, 44, 10);
-  lv_obj_set_width(g_ui.city_l, 232);
+  lv_obj_set_pos(g_ui.city_l, WX(34, 44), WX(13, 10));
+  lv_obj_set_width(g_ui.city_l, WX(118, 232));
   lv_obj_set_style_text_align(g_ui.city_l, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_long_mode(g_ui.city_l, LV_LABEL_LONG_DOT);
 
-  make_btn(scr, 280, 6, 32, 32, LV_SYMBOL_RIGHT, next_cb, NULL);
-  make_btn(scr, 318, 6, 40, 32, g_imperial ? "F" : "C", unit_cb, &g_ui.unit_l);
-  make_btn(scr, 364, 6, 40, 32, LV_SYMBOL_REFRESH, refresh_cb, NULL);
+  make_btn(scr, WX(154, 280), 6, WX(28, 32), 32, LV_SYMBOL_RIGHT, next_cb, NULL);
+  make_btn(scr, WX(186, 318), 6, WX(30, 40), 32, g_imperial ? "F" : "C", unit_cb, &g_ui.unit_l);
+  make_btn(scr, WX(218, 364), 6, WX(30, 40), 32, LV_SYMBOL_REFRESH, refresh_cb, NULL);
 
-  /* Hero card (x=8..472, y=44..160) */
+  /* Hero card (x=8..472, y=44..160; small: x=4..316, y=48..142) */
 
   g_ui.hero = lv_obj_create(scr);
-  lv_obj_set_pos(g_ui.hero, 8, 44);
-  lv_obj_set_size(g_ui.hero, 464, 114);
+  lv_obj_set_pos(g_ui.hero, WX(4, 8), WX(48, 44));
+  lv_obj_set_size(g_ui.hero, WX(312, 464), WX(94, 114));
   lv_obj_set_style_bg_color(g_ui.hero, lv_color_hex(0x1a4168), 0);
   lv_obj_set_style_border_width(g_ui.hero, 0, 0);
   lv_obj_set_style_radius(g_ui.hero, 12, 0);
@@ -1283,7 +1291,7 @@ void weather_build(lv_obj_t *scr, bool imperial_default, int utcoff_min)
   lv_obj_remove_flag(g_ui.hero, LV_OBJ_FLAG_SCROLLABLE);
 
   g_ui.icon_box = lv_obj_create(g_ui.hero);
-  lv_obj_set_pos(g_ui.icon_box, 6, 12);
+  lv_obj_set_pos(g_ui.icon_box, WX(0, 6), WX(3, 12));
   lv_obj_set_size(g_ui.icon_box, 96, 88);
   lv_obj_set_style_bg_opa(g_ui.icon_box, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(g_ui.icon_box, 0, 0);
@@ -1291,51 +1299,51 @@ void weather_build(lv_obj_t *scr, bool imperial_default, int utcoff_min)
   lv_obj_remove_flag(g_ui.icon_box, LV_OBJ_FLAG_SCROLLABLE);
 
   g_ui.temp_l = lv_label_create(g_ui.hero);
-  lv_obj_set_style_text_font(g_ui.temp_l, &lv_font_montserrat_48, 0);
+  lv_obj_set_style_text_font(g_ui.temp_l, &UI_FONT_48, 0);
   lv_obj_set_style_text_color(g_ui.temp_l, lv_color_white(), 0);
-  lv_obj_set_pos(g_ui.temp_l, 108, 6);
+  lv_obj_set_pos(g_ui.temp_l, WX(96, 108), WX(4, 6));
   lv_label_set_text(g_ui.temp_l, "--");
 
   g_ui.cond_l = lv_label_create(g_ui.hero);
-  lv_obj_set_style_text_font(g_ui.cond_l, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(g_ui.cond_l, &UI_FONT_20, 0);
   lv_obj_set_style_text_color(g_ui.cond_l, lv_color_hex(0xdce8f6), 0);
-  lv_obj_set_pos(g_ui.cond_l, 110, 60);
-  lv_obj_set_width(g_ui.cond_l, 162);
+  lv_obj_set_pos(g_ui.cond_l, WX(97, 110), WX(50, 60));
+  lv_obj_set_width(g_ui.cond_l, WX(100, 162));
   lv_label_set_long_mode(g_ui.cond_l, LV_LABEL_LONG_DOT);
 
   g_ui.sub_l = lv_label_create(g_ui.hero);
-  lv_obj_set_style_text_font(g_ui.sub_l, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(g_ui.sub_l, &UI_FONT_14, 0);
   lv_obj_set_style_text_color(g_ui.sub_l, lv_color_hex(0x9cb4cc), 0);
-  lv_obj_set_pos(g_ui.sub_l, 110, 88);
-  lv_obj_set_width(g_ui.sub_l, 162);
+  lv_obj_set_pos(g_ui.sub_l, WX(97, 110), WX(72, 88));
+  lv_obj_set_width(g_ui.sub_l, WX(100, 162));
   lv_label_set_long_mode(g_ui.sub_l, LV_LABEL_LONG_CLIP);
 
   div = lv_obj_create(g_ui.hero);
-  lv_obj_set_pos(div, 276, 16);
-  lv_obj_set_size(div, 1, 82);
+  lv_obj_set_pos(div, WX(199, 276), WX(10, 16));
+  lv_obj_set_size(div, 1, WX(74, 82));
   lv_obj_set_style_bg_color(div, lv_color_hex(0x456684), 0);
   lv_obj_set_style_border_width(div, 0, 0);
   lv_obj_set_style_radius(div, 0, 0);
 
-  g_ui.wind_l = make_stat(g_ui.hero, 18, "WIND");
-  g_ui.hum_l  = make_stat(g_ui.hero, 42, "HUMID");
-  g_ui.pres_l = make_stat(g_ui.hero, 66, "PRESS");
+  g_ui.wind_l = make_stat(g_ui.hero, WX(10, 18), WX("WND", "WIND"));
+  g_ui.hum_l  = make_stat(g_ui.hero, WX(30, 42), WX("HUM", "HUMID"));
+  g_ui.pres_l = make_stat(g_ui.hero, WX(50, 66), WX("BAR", "PRESS"));
 
   g_ui.upd_l = lv_label_create(g_ui.hero);
-  lv_obj_set_style_text_font(g_ui.upd_l, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(g_ui.upd_l, &UI_FONT_14, 0);
   lv_obj_set_style_text_color(g_ui.upd_l, lv_color_hex(0x88b8e6), 0);
-  lv_obj_set_pos(g_ui.upd_l, 286, 88);
-  lv_obj_set_width(g_ui.upd_l, 170);
+  lv_obj_set_pos(g_ui.upd_l, WX(204, 286), WX(72, 88));
+  lv_obj_set_width(g_ui.upd_l, WX(104, 170));
   lv_obj_set_style_text_align(g_ui.upd_l, LV_TEXT_ALIGN_RIGHT, 0);
   lv_label_set_long_mode(g_ui.upd_l, LV_LABEL_LONG_DOT);
 
-  /* 5-day forecast strip (y=164..264) */
+  /* 5-day forecast strip (y=164..264; small: 146..236) */
 
   for (int i = 0; i < WX_DAYS; i++)
     {
       lv_obj_t *c = lv_obj_create(scr);
-      lv_obj_set_pos(c, 8 + i * 94, 164);
-      lv_obj_set_size(c, 88, 100);
+      lv_obj_set_pos(c, WX(4 + i * 63, 8 + i * 94), WX(146, 164));
+      lv_obj_set_size(c, WX(60, 88), WX(90, 100));
       lv_obj_set_style_bg_color(c, lv_color_hex(0x163350), 0);
       lv_obj_set_style_border_width(c, 0, 0);
       lv_obj_set_style_radius(c, 10, 0);
@@ -1344,15 +1352,15 @@ void weather_build(lv_obj_t *scr, bool imperial_default, int utcoff_min)
       g_ui.day_card[i] = c;
 
       lv_obj_t *dn = lv_label_create(c);
-      lv_obj_set_style_text_font(dn, &lv_font_montserrat_14, 0);
+      lv_obj_set_style_text_font(dn, &UI_FONT_14, 0);
       lv_obj_set_style_text_color(dn, lv_color_hex(0xdce8f6), 0);
-      lv_obj_align(dn, LV_ALIGN_TOP_MID, 0, 6);
+      lv_obj_align(dn, LV_ALIGN_TOP_MID, 0, WX(3, 6));
       lv_label_set_text(dn, "---");
       g_ui.day_name[i] = dn;
 
       lv_obj_t *di = lv_obj_create(c);
       lv_obj_set_size(di, 42, 28);
-      lv_obj_align(di, LV_ALIGN_TOP_MID, 0, 26);
+      lv_obj_align(di, LV_ALIGN_TOP_MID, 0, WX(20, 26));
       lv_obj_set_style_bg_opa(di, LV_OPA_TRANSP, 0);
       lv_obj_set_style_border_width(di, 0, 0);
       lv_obj_set_style_pad_all(di, 0, 0);
@@ -1360,16 +1368,16 @@ void weather_build(lv_obj_t *scr, bool imperial_default, int utcoff_min)
       g_ui.day_icon[i] = di;
 
       lv_obj_t *dt = lv_label_create(c);
-      lv_obj_set_style_text_font(dt, &lv_font_montserrat_14, 0);
+      lv_obj_set_style_text_font(dt, &UI_FONT_14, 0);
       lv_obj_set_style_text_color(dt, lv_color_white(), 0);
-      lv_obj_align(dt, LV_ALIGN_TOP_MID, 0, 59);
+      lv_obj_align(dt, LV_ALIGN_TOP_MID, 0, WX(52, 59));
       lv_label_set_text(dt, "-- / --");
       g_ui.day_temp[i] = dt;
 
       lv_obj_t *dp = lv_label_create(c);
-      lv_obj_set_style_text_font(dp, &lv_font_montserrat_14, 0);
+      lv_obj_set_style_text_font(dp, &UI_FONT_14, 0);
       lv_obj_set_style_text_color(dp, lv_color_hex(0x58c8f0), 0);
-      lv_obj_align(dp, LV_ALIGN_TOP_MID, 0, 78);
+      lv_obj_align(dp, LV_ALIGN_TOP_MID, 0, WX(69, 78));
       lv_label_set_text(dp, "");
       g_ui.day_pop[i] = dp;
     }

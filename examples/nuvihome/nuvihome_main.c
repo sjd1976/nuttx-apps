@@ -13,6 +13,7 @@
 #include <nuttx/config.h>
 
 #include <malloc.h>
+#include <sys/statfs.h>
 #include <sys/stat.h>
 #include <stdlib.h>
 #include <dirent.h>
@@ -29,6 +30,7 @@
 #include <sys/utsname.h>
 #include <sys/boardctl.h>
 #include <pthread.h>
+#include <nuttx/audio/nuvi_pcm.h>
 #include <nuttx/fs/ioctl.h>
 
 #include <lvgl/lvgl.h>
@@ -40,8 +42,13 @@
 #include <lvgl/src/libs/tjpgd/tjpgd.h>
 #include <lvgl/src/draw/lv_image_decoder_private.h>
 
+#include "nuvi_paths.h"
 #include "fwu.h"
 #include "powertest.h"
+#include "ui_font.h"
+#ifdef CONFIG_AUDIOUTILS_LIBMAD
+#  include "mp3play.h"
+#endif
 #ifdef CONFIG_EXAMPLES_NUVIBT
 #  include "bt_vm.h"
 #  include "phone.h"
@@ -50,6 +57,7 @@
 #ifdef CONFIG_NET_SLIP
 #  include "netapp.h"
 #  include "weather.h"
+#  include "webcams.h"
 #endif
 #if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
 #  include <spawn.h>
@@ -57,8 +65,14 @@
 #  include "myapps.h"
 #endif
 
-#define SCR_W     480
-#define SCR_H     272
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX
+#  define SCR_W   320
+#  define SCR_H   240
+#else
+#  define SCR_W   480
+#  define SCR_H   272
+#endif
+#define SCR_SMALL (SCR_W < 480)          /* 320x240 layout */
 #define BAR_H     32
 #define PAINT_TB  40                    /* paint toolbar height */
 #define CANVAS_H  (SCR_H - PAINT_TB)
@@ -66,9 +80,6 @@
 static lv_obj_t *g_home;                /* home screen (kept alive) */
 static lv_obj_t *g_homebtn;             /* top-layer "back to home" button */
 
-#define PCMIOC_SETRATE  _AUDIOIOC(0x70)
-#define PCMIOC_SETVOL   _AUDIOIOC(0x71)
-#define PCMIOC_DRAIN    _AUDIOIOC(0x72)
 
 static void snd_click(void);
 static bool power_read(int *pct, int *ext, unsigned long *presses,
@@ -216,25 +227,297 @@ static void go_home_cb(lv_event_t *e)
 
 static uint16_t g_canvas_buf[SCR_W * CANVAS_H] __attribute__((aligned(4)));
 static lv_obj_t *g_canvas;
-static uint16_t g_pen = 0xffff;
+static uint16_t g_pen = 0x0000;
+static bool g_paint_loaded;             /* g_canvas_buf holds the drawing */
+static volatile bool g_paint_dirty;              /* not on the drive yet */
+static uint32_t g_paint_last;           /* time of the last stroke */
+static lv_timer_t *g_paint_timer;
+
+/* The drawing stays until "Clear": it is kept as a normal picture (16-bit
+ * BMP, also for the Files app and a PC), saved on the way out and after a
+ * pause.
+ */
+
+#define PAINT_DIR  NUVI_DRIVE
+#define PAINT_FILE    PAINT_DIR "/paint.bmp"
+#define PAINT_NEW     PAINT_DIR "/paint.new"
+#define PAINT_HDR     66
+#define PAINT_SAVE_MS 5000
 static int g_lastx = -1;
 static int g_lasty = -1;
 
+static void paint_put32(uint8_t *p, uint32_t v)
+{
+  p[0] = v;
+  p[1] = v >> 8;
+  p[2] = v >> 16;
+  p[3] = v >> 24;
+}
+
+static void paint_header(uint8_t *h)
+{
+  memset(h, 0, PAINT_HDR);
+  h[0] = 'B';
+  h[1] = 'M';
+  paint_put32(h + 2, PAINT_HDR + sizeof(g_canvas_buf));
+  paint_put32(h + 10, PAINT_HDR);
+  paint_put32(h + 14, 40);
+  paint_put32(h + 18, SCR_W);
+  paint_put32(h + 22, CANVAS_H);
+  h[26] = 1;                                     /* planes */
+  h[28] = 16;                                    /* bits per pixel */
+  h[30] = 3;                                     /* colour masks follow */
+  paint_put32(h + 34, sizeof(g_canvas_buf));
+  paint_put32(h + 54, 0xf800);
+  paint_put32(h + 58, 0x07e0);
+  paint_put32(h + 62, 0x001f);
+}
+
+static bool paint_io(int fd, bool wr, void *buf, size_t n)
+{
+  uint8_t *p = buf;
+
+  while (n > 0)
+    {
+      ssize_t r = wr ? write(fd, p, n) : read(fd, p, n);
+
+      if (r <= 0)
+        {
+          return false;
+        }
+
+      p += r;
+      n -= r;
+    }
+
+  return true;
+}
+
+/* BMP rows go from the bottom to the top.  All rows in one go: turned over
+ * in memory.
+ */
+
+static void paint_flip(uint16_t *px)
+{
+  uint16_t row[32];
+
+  for (int y = 0; y < CANVAS_H / 2; y++)
+    {
+      uint16_t *a = &px[y * SCR_W];
+      uint16_t *b = &px[(CANVAS_H - 1 - y) * SCR_W];
+
+      for (int x = 0; x < SCR_W; x += 32)
+        {
+          size_t n = (SCR_W - x < 32 ? SCR_W - x : 32) * 2;
+
+          memcpy(row, a + x, n);
+          memcpy(a + x, b + x, n);
+          memcpy(b + x, row, n);
+        }
+    }
+}
+
+/* Saving takes up to 2.5 s (slow flash on the 1390).  A thread writes a copy,
+ * so the launcher goes on drawing.
+ */
+
+static volatile bool g_paint_busy;
+
+static void paint_write(uint16_t *px)
+{
+  uint8_t hdr[PAINT_HDR];
+  bool ok = false;
+  int fd = open(PAINT_NEW, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+
+  if (fd >= 0)
+    {
+      paint_header(hdr);
+      paint_flip(px);
+      ok = paint_io(fd, true, hdr, sizeof(hdr)) &&
+           paint_io(fd, true, px, sizeof(g_canvas_buf));
+      ok = close(fd) == 0 && ok;
+    }
+
+  if (ok)
+    {
+      unlink(PAINT_FILE);
+      ok = rename(PAINT_NEW, PAINT_FILE) == 0;
+    }
+
+  if (!ok)
+    {
+      g_paint_dirty = true;                      /* try again */
+    }
+
+  printf("home: paint: drawing %s\n", ok ? "saved" : "NOT saved");
+}
+
+static void *paint_thread(void *arg)
+{
+  paint_write(arg);
+  free(arg);
+  g_paint_busy = false;
+  return NULL;
+}
+
+static void paint_save(void)
+{
+  struct sched_param sp;
+  pthread_attr_t attr;
+  pthread_t th;
+  uint16_t *px;
+
+  if (!g_paint_dirty || g_paint_busy)            /* busy: the timer retries */
+    {
+      return;
+    }
+
+  px = malloc(sizeof(g_canvas_buf));
+  if (px == NULL)
+    {
+      return;
+    }
+
+  memcpy(px, g_canvas_buf, sizeof(g_canvas_buf));
+  g_paint_dirty = false;
+  g_paint_busy = true;
+
+  sp.sched_priority = 60;                        /* below the launcher */
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 6144);
+  pthread_attr_setschedpolicy(&attr, SCHED_RR);
+  pthread_attr_setschedparam(&attr, &sp);
+  pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+  if (pthread_create(&th, &attr, paint_thread, px) == 0)
+    {
+      pthread_detach(th);
+    }
+  else
+    {
+      paint_thread(px);
+    }
+}
+
+/* Before a restart or power-off: everything must be on the drive. */
+
+static void paint_sync(void)
+{
+  for (int k = 0; k < 2; k++)
+    {
+      for (int i = 0; g_paint_busy && i < 500; i++)
+        {
+          usleep(10000);
+        }
+
+      paint_save();
+    }
+
+  for (int i = 0; g_paint_busy && i < 500; i++)
+    {
+      usleep(10000);
+    }
+}
+
+static void paint_load(void)
+{
+  uint8_t want[PAINT_HDR];
+  uint8_t hdr[PAINT_HDR];
+  bool ok = false;
+  int fd;
+
+  if (g_paint_loaded)
+    {
+      return;
+    }
+
+  fd = open(PAINT_FILE, O_RDONLY);
+  if (fd < 0)
+    {
+      fd = open(PAINT_NEW, O_RDONLY);            /* power lost in between */
+    }
+
+  if (fd >= 0)
+    {
+      paint_header(want);
+      ok = paint_io(fd, false, hdr, sizeof(hdr)) &&
+           memcmp(hdr, want, sizeof(hdr)) == 0 &&
+           paint_io(fd, false, g_canvas_buf, sizeof(g_canvas_buf));
+      close(fd);
+    }
+
+  if (ok)
+    {
+      paint_flip(g_canvas_buf);
+    }
+  else
+    {
+      memset(g_canvas_buf, 0xff, sizeof(g_canvas_buf));
+    }
+
+  g_paint_loaded = true;
+}
+
+static void paint_timer_cb(lv_timer_t *t)
+{
+  if (g_paint_dirty && g_lastx < 0 &&
+      lv_tick_elaps(g_paint_last) >= PAINT_SAVE_MS)
+    {
+      g_paint_last = lv_tick_get();              /* next try, if it fails */
+      paint_save();
+    }
+}
+
+static void paint_delete_cb(lv_event_t *e)
+{
+  lv_timer_delete(g_paint_timer);
+  g_paint_timer = NULL;
+  g_lastx = -1;
+  if (g_paint_busy && g_paint_dirty)             /* an older copy is on its way */
+    {
+      paint_sync();
+    }
+
+  paint_save();
+}
+
+/* Brush: radius in pixels, chosen with the two circles on the right */
+
+static const uint8_t g_brushes[] =
+{
+  1, 2, 3, 5, 8, 12, 17
+};
+
+#define PAINT_BAR   48                           /* width of that column */
+#define NBRUSHES    ((int)sizeof(g_brushes))
+
+static int g_brush = 2;
+static bool g_erase;
+static lv_obj_t *g_brush_dot;
+static lv_obj_t *g_erase_btn;
+static int g_rawx;
+static int g_rawy;
+static int g_smx;                                /* smoothed, 1/16 pixel */
+static int g_smy;
+
 static void stamp(int cx, int cy)
 {
-  for (int y = cy - 3; y <= cy + 3; y++)
+  int r = g_brushes[g_brush];
+  int r2 = r * r + r / 2;
+  uint16_t pen = g_erase ? 0xffff : g_pen;
+
+  for (int y = cy - r; y <= cy + r; y++)
     {
       if (y < 0 || y >= CANVAS_H)
         {
           continue;
         }
 
-      for (int x = cx - 3; x <= cx + 3; x++)
+      for (int x = cx - r; x <= cx + r; x++)
         {
           if (x >= 0 && x < SCR_W && (x - cx) * (x - cx) +
-              (y - cy) * (y - cy) <= 10)
+              (y - cy) * (y - cy) <= r2)
             {
-              g_canvas_buf[y * SCR_W + x] = g_pen;
+              g_canvas_buf[y * SCR_W + x] = pen;
             }
         }
     }
@@ -245,68 +528,223 @@ static void paint_line(int x0, int y0, int x1, int y1)
   int dx = x1 > x0 ? x1 - x0 : x0 - x1;
   int dy = y1 > y0 ? y1 - y0 : y0 - y1;
   int n = dx > dy ? dx : dy;
+  int r = g_brushes[g_brush];
+  lv_area_t a;
 
   if (n == 0)
     {
       stamp(x0, y0);
-      return;
     }
 
-  for (int i = 0; i <= n; i++)
+  for (int i = 0; n > 0 && i <= n; i++)
     {
       stamp(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n);
     }
+
+  /* Only redraw what changed: quicker, so the line follows the pen */
+
+  a.x1 = LV_MIN(x0, x1) - r;
+  a.x2 = LV_MAX(x0, x1) + r;
+  a.y1 = LV_MIN(y0, y1) - r + PAINT_TB;
+  a.y2 = LV_MAX(y0, y1) + r + PAINT_TB;
+  lv_obj_invalidate_area(g_canvas, &a);
+}
+
+/* The panel's readings tremble by a pixel or two.  Follow small movements
+ * slowly and large ones at once: straight lines get straight, and quick
+ * strokes do not lag.
+ */
+
+static void paint_follow(int x, int y)
+{
+  int dx = x * 16 - g_smx;
+  int dy = y * 16 - g_smy;
+  int d = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+  int w = d / 16 + 3;                            /* of 16 */
+
+  if (w > 14)
+    {
+      w = 14;
+    }
+
+  g_smx += dx * w / 16;
+  g_smy += dy * w / 16;
 }
 
 static void canvas_cb(lv_event_t *e)
 {
   lv_event_code_t code = lv_event_get_code(e);
   lv_point_t p;
+  int x;
+  int y;
 
   if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
     {
+      if (g_lastx >= 0)
+        {
+          paint_line(g_lastx, g_lasty, g_rawx, g_rawy);
+        }
+
       g_lastx = -1;
       return;
     }
 
   lv_indev_get_point(lv_indev_active(), &p);
-  p.y -= PAINT_TB;
+  g_rawx = p.x;
+  g_rawy = p.y - PAINT_TB;
 
   if (g_lastx < 0)
     {
-      paint_line(p.x, p.y, p.x, p.y);
+      g_smx = g_rawx * 16;
+      g_smy = g_rawy * 16;
+      g_lastx = g_rawx;
+      g_lasty = g_rawy;
     }
   else
     {
-      paint_line(g_lastx, g_lasty, p.x, p.y);
+      paint_follow(g_rawx, g_rawy);
     }
 
-  g_lastx = p.x;
-  g_lasty = p.y;
-  lv_obj_invalidate(g_canvas);
+  x = (g_smx + 8) / 16;
+  y = (g_smy + 8) / 16;
+  paint_line(g_lastx, g_lasty, x, y);
+  g_lastx = x > 0 ? x : 0;                       /* below 0 = pen is up */
+  g_lasty = y;
+  g_paint_dirty = true;
+  g_paint_last = lv_tick_get();
+}
+
+/* The dot between the circles shows the brush: size and colour */
+
+static void brush_show(void)
+{
+  int d = g_brushes[g_brush] * 2 + 1;
+  uint16_t c = g_erase ? 0xffff : g_pen;
+
+  lv_obj_set_size(g_brush_dot, d, d);
+  lv_obj_set_style_bg_color(g_brush_dot, lv_color_make((c >> 11) << 3,
+                            ((c >> 5) & 0x3f) << 2, (c & 0x1f) << 3), 0);
+  lv_obj_center(g_brush_dot);
+  lv_obj_set_style_bg_color(g_erase_btn,
+                            lv_color_hex(g_erase ? 0x2a8fe0 : 0x505860), 0);
+}
+
+static void brush_cb(lv_event_t *e)
+{
+  int n = g_brush + (int)(intptr_t)lv_event_get_user_data(e);
+
+  g_brush = n < 0 ? 0 : n >= NBRUSHES ? NBRUSHES - 1 : n;
+  brush_show();
+}
+
+static void erase_cb(lv_event_t *e)
+{
+  g_erase = !g_erase;
+  brush_show();
 }
 
 static void swatch_cb(lv_event_t *e)
 {
   g_pen = (uint16_t)(uintptr_t)lv_event_get_user_data(e);
+  g_erase = false;
+  brush_show();
 }
 
 static void clear_cb(lv_event_t *e)
 {
-  memset(g_canvas_buf, 0, sizeof(g_canvas_buf));
+  memset(g_canvas_buf, 0xff, sizeof(g_canvas_buf));
+  g_paint_dirty = true;
+  g_paint_last = lv_tick_get();
   lv_obj_invalidate(g_canvas);
+}
+
+static lv_obj_t *bar_button(lv_obj_t *bar, int y, int h, lv_event_cb_t cb,
+                            intptr_t arg)
+{
+  lv_obj_t *b = lv_button_create(bar);
+
+  lv_obj_set_size(b, PAINT_BAR - 6, h);
+  lv_obj_set_pos(b, 3, y);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x505860), 0);
+  lv_obj_set_style_radius(b, 6, 0);
+  lv_obj_set_style_shadow_width(b, 0, 0);
+  lv_obj_set_style_pad_all(b, 0, 0);
+  lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)arg);
+  return b;
+}
+
+static lv_obj_t *bar_shape(lv_obj_t *parent, int w, int h, int radius,
+                           uint32_t color)
+{
+  lv_obj_t *o = lv_obj_create(parent);
+
+  lv_obj_remove_style_all(o);
+  lv_obj_set_size(o, w, h);
+  lv_obj_set_style_radius(o, radius, 0);
+  lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+  lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_center(o);
+  return o;
+}
+
+static void paint_bar(lv_obj_t *scr)
+{
+  int h = CANVAS_H;
+  int bh = (h - 44 - 5 * 4) / 3;
+  lv_obj_t *bar = lv_obj_create(scr);
+  lv_obj_t *o;
+
+  lv_obj_remove_style_all(bar);
+  lv_obj_set_size(bar, PAINT_BAR, h);
+  lv_obj_set_pos(bar, SCR_W - PAINT_BAR, PAINT_TB);
+  lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(bar, lv_color_hex(0x303840), 0);
+  lv_obj_add_flag(bar, LV_OBJ_FLAG_CLICKABLE);   /* no drawing under it */
+  lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+
+  o = bar_button(bar, 4, bh, brush_cb, 1);
+  bar_shape(o, 30, 30, LV_RADIUS_CIRCLE, 0xffffff);
+
+  o = bar_shape(bar, 42, 44, 6, 0xc0c8d0);       /* the brush itself */
+  lv_obj_align(o, LV_ALIGN_TOP_MID, 0, bh + 8);
+  g_brush_dot = bar_shape(o, 7, 7, LV_RADIUS_CIRCLE, 0);
+
+  o = bar_button(bar, bh + 56, bh, brush_cb, -1);
+  bar_shape(o, 12, 12, LV_RADIUS_CIRCLE, 0xffffff);
+
+  /* An eraser: pink rubber in a blue sleeve, tilted */
+
+  g_erase_btn = bar_button(bar, 2 * bh + 60, bh, erase_cb, 0);
+  for (int i = 0; i < 2; i++)
+    {
+      static const lv_point_precise_t pts[2][2] =
+      {
+        { { 12, 32 }, { 20, 22 } }, { { 20, 22 }, { 30, 10 } }
+      };
+
+      lv_obj_t *l = lv_line_create(g_erase_btn);
+
+      lv_line_set_points(l, pts[i], 2);
+      lv_obj_set_style_line_width(l, 14, 0);
+      lv_obj_set_style_line_color(l, lv_color_hex(i == 0 ? 0xf48fb1 :
+                                                  0x3f6fd0), 0);
+      lv_obj_set_pos(l, 0, (bh - 42) / 2);
+    }
 }
 
 static void open_paint(void)
 {
   static const uint16_t colors[] =
   {
-    0xffff, 0xf800, 0xfd20, 0xffe0, 0x07e0, 0x07ff, 0x001f, 0xf81f
+    0x0000, 0x8a22, 0xf800, 0xfd20, 0xffe0, 0x07e0, 0x07ff, 0x001f, 0xf81f,
+    0xffff
   };
 
-  lv_obj_t *scr = app_screen(lv_color_black());
+  lv_obj_t *scr = app_screen(lv_color_hex(0x303840));
 
-  memset(g_canvas_buf, 0, sizeof(g_canvas_buf));
+  paint_load();
+  g_erase = false;
   g_canvas = lv_canvas_create(scr);
   lv_canvas_set_buffer(g_canvas, g_canvas_buf, SCR_W, CANVAS_H,
                        LV_COLOR_FORMAT_RGB565);
@@ -316,13 +754,17 @@ static void open_paint(void)
   lv_obj_add_event_cb(g_canvas, canvas_cb, LV_EVENT_PRESSING, NULL);
   lv_obj_add_event_cb(g_canvas, canvas_cb, LV_EVENT_RELEASED, NULL);
   lv_obj_add_event_cb(g_canvas, canvas_cb, LV_EVENT_PRESS_LOST, NULL);
+  lv_obj_add_event_cb(g_canvas, paint_delete_cb, LV_EVENT_DELETE, NULL);
+  g_paint_timer = lv_timer_create(paint_timer_cb, 1000, NULL);
 
-  for (int i = 0; i < 8; i++)
+  for (int i = 0; i < 10; i++)
     {
       lv_obj_t *sw = lv_button_create(scr);
 
-      lv_obj_set_size(sw, 36, 32);
-      lv_obj_set_pos(sw, 4 + i * 40, 4);
+      lv_obj_set_size(sw, SCR_SMALL ? 18 : 29, 32);
+      lv_obj_set_pos(sw, 4 + i * (SCR_SMALL ? 21 : 32), 4);
+      lv_obj_set_style_border_width(sw, 1, 0);
+      lv_obj_set_style_border_color(sw, lv_color_hex(0xa0a8b0), 0);
       lv_obj_set_style_bg_color(sw, lv_color_make((colors[i] >> 11) << 3,
                                 ((colors[i] >> 5) & 0x3f) << 2,
                                 (colors[i] & 0x1f) << 3), 0);
@@ -332,12 +774,16 @@ static void open_paint(void)
     }
 
   lv_obj_t *clr = lv_button_create(scr);
-  lv_obj_set_size(clr, 70, 32);
-  lv_obj_set_pos(clr, 330, 4);
+  lv_obj_set_size(clr, SCR_SMALL ? 32 : 70, 32);
+  lv_obj_set_pos(clr, SCR_SMALL ? 214 : 330, 4);
   lv_obj_add_event_cb(clr, clear_cb, LV_EVENT_CLICKED, NULL);
   lv_obj_t *l = lv_label_create(clr);
-  lv_label_set_text(l, LV_SYMBOL_TRASH " Clear");
+  lv_label_set_text(l, SCR_SMALL ? LV_SYMBOL_TRASH :
+                    LV_SYMBOL_TRASH " Clear");
   lv_obj_center(l);
+
+  paint_bar(scr);
+  brush_show();
 }
 
 /****************************************************************************
@@ -404,7 +850,7 @@ static void open_touchtest(void)
 
   g_tt.label = lv_label_create(scr);
   lv_obj_set_style_text_color(g_tt.label, lv_color_white(), 0);
-  lv_obj_set_style_text_font(g_tt.label, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(g_tt.label, &UI_FONT_20, 0);
   lv_label_set_text(g_tt.label, "Touch anywhere\n(finger or stylus)");
   lv_obj_align(g_tt.label, LV_ALIGN_BOTTOM_LEFT, 10, -10);
 }
@@ -423,7 +869,11 @@ static void open_touchtest(void)
  ****************************************************************************/
 
 #define SETTINGS_EMMC "/mnt/garmin/nuvi52.cfg"
-#define SETTINGS_SD   "/mnt/sd/nuvi52.cfg"
+#ifdef CONFIG_ARCH_BOARD_NUVI200                    /* may share a card with a 350 */
+#  define SETTINGS_SD "/mnt/sd/nuvi200.cfg"
+#else
+#  define SETTINGS_SD "/mnt/sd/nuvi52.cfg"
+#endif
 
 enum settings_where_e
 {
@@ -863,7 +1313,7 @@ static void open_calibrate(void)
 
   g_cb.label = lv_label_create(g_cb.scr);
   lv_obj_set_style_text_color(g_cb.label, lv_color_white(), 0);
-  lv_obj_set_style_text_font(g_cb.label, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(g_cb.label, &UI_FONT_16, 0);
   lv_obj_set_style_text_align(g_cb.label, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_align(g_cb.label, LV_ALIGN_CENTER, 0, 50);
 
@@ -1349,7 +1799,7 @@ static void pic_open(int idx)
   lv_obj_set_width(g_fl->pic_lbl, SCR_W - 70);
   lv_label_set_long_mode(g_fl->pic_lbl, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_color(g_fl->pic_lbl, lv_color_white(), 0);
-  lv_obj_set_style_text_font(g_fl->pic_lbl, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(g_fl->pic_lbl, &UI_FONT_14, 0);
   lv_obj_set_style_bg_color(g_fl->pic_lbl, lv_color_black(), 0);
   lv_obj_set_style_bg_opa(g_fl->pic_lbl, LV_OPA_60, 0);
   lv_obj_set_style_pad_all(g_fl->pic_lbl, 4, 0);
@@ -1396,7 +1846,7 @@ static void files_view(const struct fentry_s *fe)
   lv_obj_set_width(body, SCR_W - 40);
   lv_obj_set_pos(body, 0, 44);
   lv_obj_set_style_text_color(body, lv_color_hex(0xd0d8e0), 0);
-  lv_obj_set_style_text_font(body, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(body, &UI_FONT_14, 0);
 
   if (!files_is_text(fe->name))
     {
@@ -1495,6 +1945,9 @@ static void *wav_thread(void *arg)
   int fd = open(w->path, O_RDONLY);
   int au = open("/dev/audio0", O_WRONLY);
 
+#ifdef CONFIG_AUDIOUTILS_LIBMAD
+  mp3_pause(true);
+#endif
   if (fd < 0 || au < 0 || read(fd, hdr, 12) != 12 ||
       memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0)
     {
@@ -1672,14 +2125,14 @@ static void wav_open(const struct fentry_s *fe)
   strlcpy(g_wav.info, "", sizeof(g_wav.info));
 
   g_wav.box = lv_obj_create(g_fl->scr);
-  lv_obj_set_size(g_wav.box, 360, 170);
+  lv_obj_set_size(g_wav.box, LV_MIN(360, SCR_W - 16), 170);
   lv_obj_center(g_wav.box);
   lv_obj_remove_flag(g_wav.box, LV_OBJ_FLAG_SCROLLABLE);
 
   lv_obj_t *t = lv_label_create(g_wav.box);
   lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-  lv_obj_set_width(t, 320);
-  lv_obj_set_style_text_font(t, &lv_font_montserrat_16, 0);
+  lv_obj_set_width(t, LV_MIN(320, SCR_W - 56));
+  lv_obj_set_style_text_font(t, &UI_FONT_16, 0);
   lv_label_set_text_fmt(t, LV_SYMBOL_AUDIO " %s", fe->name);
   lv_obj_align(t, LV_ALIGN_TOP_LEFT, 0, 0);
 
@@ -1797,7 +2250,7 @@ static void files_fill(void)
   while ((de = readdir(d)) != NULL && g_fl->n < FILES_MAX)
     {
       struct fentry_s *fe = &g_fl->e[g_fl->n];
-      char full[320];
+      char full[640];
       struct stat st;
 
       if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
@@ -1882,14 +2335,14 @@ static void open_files(void)
   lv_obj_set_width(g_fl->title, SCR_W - 90);
   lv_label_set_long_mode(g_fl->title, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_color(g_fl->title, lv_color_white(), 0);
-  lv_obj_set_style_text_font(g_fl->title, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(g_fl->title, &UI_FONT_20, 0);
   lv_obj_set_pos(g_fl->title, 10, 10);
 
   g_fl->list = lv_list_create(g_fl->scr);
   lv_obj_set_size(g_fl->list, SCR_W, SCR_H - 44);
   lv_obj_set_pos(g_fl->list, 0, 44);
   lv_obj_set_style_radius(g_fl->list, 0, 0);
-  lv_obj_set_style_text_font(g_fl->list, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(g_fl->list, &UI_FONT_16, 0);
 
   files_fill();
 }
@@ -1900,11 +2353,18 @@ static void open_files(void)
 
 static const char *bat_text(int mv, int pct, int ext)
 {
-  static char buf[48];
+  static char buf[80];
 
   if (mv < 2000)
     {
       return ext ? "USB, no battery" : "no battery";
+    }
+
+  if (pct < 0)
+    {
+      snprintf(buf, sizeof(buf), "%s, %d.%02d V", ext ? "USB" : "battery",
+               mv / 1000, mv % 1000 / 10);
+      return buf;
     }
 
   snprintf(buf, sizeof(buf), "battery %d.%02d V (%d%%), %s", mv / 1000,
@@ -1928,10 +2388,16 @@ static void sysinfo_tick(lv_timer_t *t)
   uname(&u);
   lv_label_set_text_fmt(label,
     "%s %s  (%s)\n"
+#if defined(CONFIG_ARCH_BOARD_NUVI200)
+    "Arch: %s  -  nuvi 200, TI OMAP1, ARM926EJ-S\n"
+#elif defined(CONFIG_ARCH_CHIP_OMAP16XX)
+    "Arch: %s  -  nuvi 350, TI OMAP1, ARM926EJ-S\n"
+#else
     "Arch: %s  -  nuvi 52, MediaTek MT3351, ARM1136 @ 468 MHz\n"
+#endif
     "Uptime: %luh %02lum %02lus\n"
     "Heap: %lu KB used, %lu KB free of %lu KB\n"
-    "LVGL %d.%d.%d  -  display 480x272 RGB565\n"
+    "LVGL %d.%d.%d  -  display %dx%d RGB565\n"
     "Power: %s",
     u.sysname, u.release, u.version, u.machine,
     (unsigned long)(s / 3600), (unsigned long)(s / 60 % 60),
@@ -1939,6 +2405,7 @@ static void sysinfo_tick(lv_timer_t *t)
     (unsigned long)(mi.uordblks / 1024), (unsigned long)(mi.fordblks / 1024),
     (unsigned long)(mi.arena / 1024),
     LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH,
+    SCR_W, SCR_H,
     bat_text(mv, pct, ext));
 }
 
@@ -2114,14 +2581,14 @@ static void open_usbdrive(void)
   int ret = usbdrive_on();
 
   lv_obj_set_style_text_color(icon, lv_color_hex(0x60c0ff), 0);
-  lv_obj_set_style_text_font(icon, &lv_font_montserrat_24, 0);
+  lv_obj_set_style_text_font(icon, &UI_FONT_24, 0);
   lv_label_set_text(icon, LV_SYMBOL_USB);
   lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 30);
 
   lv_obj_set_width(msg, SCR_W - 40);
   lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_set_style_text_color(msg, lv_color_white(), 0);
-  lv_obj_set_style_text_font(msg, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(msg, &UI_FONT_20, 0);
   lv_obj_align(msg, LV_ALIGN_TOP_MID, 0, 100);
 
   if (ret == 0)
@@ -2155,7 +2622,7 @@ static void open_usbdrive(void)
     }
 }
 
-static void usbdrive_btn_cb(lv_event_t *e)
+static void __attribute__((unused)) usbdrive_btn_cb(lv_event_t *e)
 {
   snd_click();
   open_usbdrive();
@@ -2366,7 +2833,7 @@ static void fwu_start(void)
       lv_msgbox_add_text(mb, "Plug the unit into USB power first, "
                              "then try again.");
       lv_msgbox_add_close_button(mb);
-      lv_obj_set_width(mb, 380);
+      lv_obj_set_width(mb, LV_MIN(380, SCR_W - 16));
       lv_obj_center(mb);
       return;
     }
@@ -2376,7 +2843,7 @@ static void fwu_start(void)
 
   lv_obj_t *title = lv_label_create(g_fwui.scr);
   lv_obj_set_style_text_color(title, lv_color_white(), 0);
-  lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
+  lv_obj_set_style_text_font(title, &UI_FONT_24, 0);
   lv_label_set_text_fmt(title, LV_SYMBOL_DOWNLOAD " Update to %s",
                         g_fwu_hdr.version);
   lv_obj_set_pos(title, 16, 14);
@@ -2389,7 +2856,7 @@ static void fwu_start(void)
   g_fwui.label = lv_label_create(g_fwui.scr);
   lv_obj_set_width(g_fwui.label, SCR_W - 40);
   lv_obj_set_style_text_color(g_fwui.label, lv_color_white(), 0);
-  lv_obj_set_style_text_font(g_fwui.label, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(g_fwui.label, &UI_FONT_20, 0);
   lv_obj_set_pos(g_fwui.label, 20, 110);
   lv_label_set_text(g_fwui.label, "Starting...");
 
@@ -2466,7 +2933,7 @@ static void fwu_btn_cb(lv_event_t *e)
   b = lv_msgbox_add_footer_button(mb, "Install");
   lv_obj_set_style_bg_color(b, lv_palette_main(LV_PALETTE_GREEN), 0);
   lv_obj_add_event_cb(b, fwu_install_cb, LV_EVENT_CLICKED, mb);
-  lv_obj_set_width(mb, 420);
+  lv_obj_set_width(mb, LV_MIN(420, SCR_W - 16));
   lv_obj_center(mb);
 }
 
@@ -2474,7 +2941,7 @@ static void fwu_btn_cb(lv_event_t *e)
  * Settings: categories on the left, the selected page on the right
  ****************************************************************************/
 
-#define SET_NAV_W   124
+#define SET_NAV_W   (SCR_SMALL ? 44 : 124)  /* small: icons only */
 #define SET_NAV_H   ((SCR_H - 46) / SET_NPAGES < 32 ? \
                      (SCR_H - 46) / SET_NPAGES : 32)
 #define SET_X       (SET_NAV_W + 12)
@@ -2510,6 +2977,7 @@ static const char * const g_set_names[SET_NPAGES] =
 static struct
 {
   lv_obj_t *panel;
+  lv_obj_t *title;
   lv_obj_t *nav[SET_NPAGES];
   lv_obj_t *tzlabel;
   lv_obj_t *gpsinfo;
@@ -2535,7 +3003,7 @@ static lv_obj_t *set_button(lv_obj_t *parent, int x, int y, int w,
   lv_obj_t *b = lv_button_create(parent);
   lv_obj_t *l = lv_label_create(b);
 
-  lv_obj_set_size(b, w, 40);
+  lv_obj_set_size(b, LV_MIN(w, SET_W - 4), 40);
   lv_obj_set_pos(b, x, y);
   lv_obj_set_ext_click_area(b, 4);
   lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, user);
@@ -2546,7 +3014,7 @@ static lv_obj_t *set_button(lv_obj_t *parent, int x, int y, int w,
 
 static void set_hint(lv_obj_t *parent, int y, const char *text)
 {
-  lv_obj_t *l = set_label(parent, &lv_font_montserrat_14, 0x8a96a2, 0, y,
+  lv_obj_t *l = set_label(parent, &UI_FONT_14, 0x8a96a2, 0, y,
                           text);
 
   lv_obj_set_width(l, SET_W - 8);
@@ -2578,8 +3046,8 @@ static void screenoff_cb(lv_event_t *e)
 
 static void set_page_display(lv_obj_t *p)
 {
-  set_label(p, &lv_font_montserrat_16, 0xffd060, 0, 4, "Brightness");
-  lv_obj_t *val = set_label(p, &lv_font_montserrat_16, 0xd0d8e0, SET_W - 52,
+  set_label(p, &UI_FONT_16, 0xffd060, 0, 4, "Brightness");
+  lv_obj_t *val = set_label(p, &UI_FONT_16, 0xd0d8e0, SET_W - 52,
                             34, "");
   lv_obj_t *sl = lv_slider_create(p);
   lv_obj_set_size(sl, SET_W - 80, 16);
@@ -2596,7 +3064,7 @@ static void set_page_display(lv_obj_t *p)
     "Never", "1 min", "5 min", "15 min", "1 h", ""
   };
 
-  set_label(p, &lv_font_montserrat_16, 0xd0d8e0, 0, 74, "Screen off after");
+  set_label(p, &UI_FONT_16, 0xd0d8e0, 0, 74, "Screen off after");
   lv_obj_t *bm = lv_buttonmatrix_create(p);
   lv_buttonmatrix_set_map(bm, offs);
   lv_buttonmatrix_set_button_ctrl_all(bm, LV_BUTTONMATRIX_CTRL_CHECKABLE);
@@ -2613,9 +3081,16 @@ static void set_page_display(lv_obj_t *p)
   lv_obj_set_size(bm, SET_W - 4, 46);
   lv_obj_set_pos(bm, 0, 98);
   lv_obj_set_style_pad_all(bm, 3, 0);
-  lv_obj_set_style_text_font(bm, &lv_font_montserrat_14, 0);
+  if (SCR_SMALL)
+    {
+      lv_obj_set_style_pad_column(bm, 3, 0);
+    }
+
+  lv_obj_set_style_text_font(bm, &UI_FONT_14, 0);
   lv_obj_add_event_cb(bm, screenoff_cb, LV_EVENT_VALUE_CHANGED, NULL);
-  set_hint(p, 154, "Tap the dark screen (or press the power button) to "
+  set_hint(p, 154, SCR_SMALL ? "A tap or the power button wakes the screen.  "
+                               "The button also switches it off." :
+                   "Tap the dark screen (or press the power button) to "
                    "wake it.  A short press of the power button switches "
                    "the screen off at any time.");
 }
@@ -2624,8 +3099,8 @@ static void set_page_display(lv_obj_t *p)
 
 static void set_page_sound(lv_obj_t *p)
 {
-  set_label(p, &lv_font_montserrat_16, 0x80d0ff, 0, 4, "Volume");
-  lv_obj_t *vv = set_label(p, &lv_font_montserrat_16, 0xd0d8e0, SET_W - 40,
+  set_label(p, &UI_FONT_16, 0x80d0ff, 0, 4, "Volume");
+  lv_obj_t *vv = set_label(p, &UI_FONT_16, 0xd0d8e0, SET_W - 40,
                            34, "");
   lv_obj_t *vs = lv_slider_create(p);
   lv_obj_set_size(vs, SET_W - 80, 16);
@@ -2776,8 +3251,8 @@ static void set_page_gps(lv_obj_t *p)
 {
   static const char *units[] = { "Metric", "Imperial", "" };
 
-  set_label(p, &lv_font_montserrat_16, 0xd0d8e0, 0, 6, "Indoor mode");
-  set_label(p, &lv_font_montserrat_14, 0x8a96a2, 0, 26,
+  set_label(p, &UI_FONT_16, 0xd0d8e0, 0, 6, "Indoor mode");
+  set_label(p, &UI_FONT_14, 0x8a96a2, 0, 26,
             "GPS receiver off");
   lv_obj_t *sw = lv_switch_create(p);
   lv_obj_set_size(sw, 64, 32);
@@ -2790,7 +3265,7 @@ static void set_page_gps(lv_obj_t *p)
 
   lv_obj_add_event_cb(sw, indoor_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-  set_label(p, &lv_font_montserrat_16, 0xd0d8e0, 0, 56,
+  set_label(p, &UI_FONT_16, 0xd0d8e0, 0, 56,
             "  Simulated satellites");
   g_simsw = lv_switch_create(p);
   lv_obj_set_size(g_simsw, 64, 32);
@@ -2808,10 +3283,11 @@ static void set_page_gps(lv_obj_t *p)
 
   lv_obj_add_event_cb(g_simsw, gpssim_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-  set_label(p, &lv_font_montserrat_16, 0xd0d8e0, 0, 104, "Time zone");
+  set_label(p, &UI_FONT_16, 0xd0d8e0, 0, 104,
+            SCR_SMALL ? "Zone" : "Time zone");
   set_button(p, SET_W - 208, 94, 48, LV_SYMBOL_MINUS, tz_cb,
              (void *)(intptr_t)-30);
-  g_set.tzlabel = set_label(p, &lv_font_montserrat_16, 0xffffff,
+  g_set.tzlabel = set_label(p, &UI_FONT_16, 0xffffff,
                             SET_W - 158, 104, "");
   lv_obj_set_width(g_set.tzlabel, 108);
   lv_obj_set_style_text_align(g_set.tzlabel, LV_TEXT_ALIGN_CENTER, 0);
@@ -2819,7 +3295,7 @@ static void set_page_gps(lv_obj_t *p)
   set_button(p, SET_W - 48, 94, 48, LV_SYMBOL_PLUS, tz_cb,
              (void *)(intptr_t)30);
 
-  set_label(p, &lv_font_montserrat_16, 0xd0d8e0, 0, 152, "Units");
+  set_label(p, &UI_FONT_16, 0xd0d8e0, 0, 152, "Units");
   lv_obj_t *bm = lv_buttonmatrix_create(p);
   lv_buttonmatrix_set_map(bm, units);
   lv_buttonmatrix_set_button_ctrl_all(bm, LV_BUTTONMATRIX_CTRL_CHECKABLE);
@@ -2831,7 +3307,7 @@ static void set_page_gps(lv_obj_t *p)
   lv_obj_set_style_pad_all(bm, 3, 0);
   lv_obj_add_event_cb(bm, units_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-  g_set.gpsinfo = set_label(p, &lv_font_montserrat_14, 0x8a96a2, 0, 190, "");
+  g_set.gpsinfo = set_label(p, &UI_FONT_14, 0x8a96a2, 0, 190, "");
   lv_obj_set_width(g_set.gpsinfo, SET_W - 8);
   lv_label_set_long_mode(g_set.gpsinfo, LV_LABEL_LONG_WRAP);
   set_gps_info(owned_timer(g_set.gpsinfo, set_gps_info, 1000, NULL));
@@ -2867,13 +3343,38 @@ static void set_page_storage(lv_obj_t *p)
 {
   struct utsname u;
 
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX
+  struct statfs st;
+
+  if (statfs("/mnt/sd", &st) == 0 && st.f_type == MSDOS_SUPER_MAGIC)
+    {
+      uint32_t mb = 1048576 / st.f_bsize;
+
+      lv_label_set_text_fmt(set_label(p, &UI_FONT_20, 0xffffff, 0,
+                                      4, ""),
+                            LV_SYMBOL_SD_CARD " SD card\n%lu of %lu MB free",
+                            (unsigned long)(st.f_bavail / mb),
+                            (unsigned long)(st.f_blocks / mb));
+      set_hint(p, 62, "Holds the settings, the clock and your files.");
+    }
+  else
+    {
+      set_label(p, &UI_FONT_20, 0xffffff, 0, 4,
+                LV_SYMBOL_SD_CARD " No SD card");
+      set_hint(p, 62, "Settings are not kept without a card.");
+    }
+#else
   set_button(p, 0, 4, 170, LV_SYMBOL_USB " USB drive", usbdrive_btn_cb,
              NULL);
   set_hint(p, 50, "Shows the built-in GARMIN drive (and a microSD card) "
                   "on a computer, e.g. to copy an update file.");
+#endif
 
   uname(&u);
-  lv_obj_t *v = set_label(p, &lv_font_montserrat_14, 0xd0d8e0, 0, 114, "");
+  lv_obj_t *v = set_label(p, &UI_FONT_14, 0xd0d8e0, 0, 114, "");
+  lv_obj_set_width(v, SET_W - 4);
+  lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
+  lv_obj_set_height(v, 18);
   lv_label_set_text_fmt(v, "Software: %s", u.version);
 
   if (!g_fwu_busy &&
@@ -2883,7 +3384,7 @@ static void set_page_storage(lv_obj_t *p)
                                 LV_SYMBOL_DOWNLOAD " Update", fwu_btn_cb,
                                 NULL);
       lv_obj_set_style_bg_color(fb, lv_palette_main(LV_PALETTE_ORANGE), 0);
-      lv_obj_t *l = set_label(p, &lv_font_montserrat_14, 0xffc060, 180, 144,
+      lv_obj_t *l = set_label(p, &UI_FONT_14, 0xffc060, 180, 144,
                               "");
       lv_obj_set_width(l, SET_W - 184);
       lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
@@ -2893,9 +3394,14 @@ static void set_page_storage(lv_obj_t *p)
     }
   else
     {
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX
+      set_hint(p, 142, "Runs from RAM only: nothing is installed on this "
+                       "unit, a reset starts the card's loader again.");
+#else
       set_hint(p, 142, "No update file found.  To update, copy "
                        FWU_FILE " to the GARMIN drive or a microSD "
                        "card, then come back here.");
+#endif
     }
 }
 
@@ -2984,14 +3490,21 @@ static void battery_tick(lv_timer_t *t)
     {
       if (strcmp(v, states[i].key) == 0)
         {
-          char why[24];
-          char ma[16];
+          char why[24] = "-";
+          char ma[16] = "";
 
           pwr_field(line, "why=", why, sizeof(why));
           pwr_field(line, "chg_set_ma=", ma, sizeof(ma));
-          if (i == 3)
+          if (i == 3 && ma[0] != '\0')
             {
               lv_label_set_text_fmt(l[0], "%s (%s mA)", states[i].text, ma);
+            }
+          else if (i == 0 && strstr(line, "ext=1") != NULL &&
+                   strstr(line, "chgen=0 gauge=0") != NULL)
+            {
+              /* nuvi 200: the charger works alone and cannot be read */
+
+              lv_label_set_text(l[0], "On USB power");
             }
           else if (strcmp(why, "-") != 0)
             {
@@ -3015,6 +3528,11 @@ static void battery_tick(lv_timer_t *t)
   pwr_field(line, "ntc=", ntc, sizeof(ntc));
   pwr_field(line, "chg_s=", secs, sizeof(secs));
   pwr_field(line, "bat_pct=", pct, sizeof(pct));
+  if (pct[0] == '-')                              /* not known on USB */
+    {
+      strlcpy(pct, "? ", sizeof(pct));
+    }
+
   int b = atoi(bat);
   int u = atoi(usb);
   int s = atoi(secs);
@@ -3060,6 +3578,13 @@ static void battery_tick(lv_timer_t *t)
       strlcpy(ntctxt, "not measured", sizeof(ntctxt));
     }
 
+  if (pwr_field(line, "temp=", ntc, sizeof(ntc)) == 0 &&   /* in C already */
+      atoi(ntc) > -99)
+    {
+      snprintf(ntctxt, sizeof(ntctxt), "about %d \xc2\xb0""F",
+               atoi(ntc) * 9 / 5 + 32);
+    }
+
   if (strcmp(v, "charge") == 0 && cur[0] == '\0')
     {
       strlcpy(curtxt, "not measured", sizeof(curtxt));
@@ -3080,15 +3605,17 @@ static void set_page_battery(lv_obj_t *p)
 {
   static lv_obj_t *l[2];
 
-  l[0] = set_label(p, &lv_font_montserrat_20, 0xffffff, 0, 2, "");
-  lv_obj_t *names = set_label(p, &lv_font_montserrat_16, 0x8a96a2, 0, 34,
+  l[0] = set_label(p, &UI_FONT_20, 0xffffff, 0, 2, "");
+  lv_obj_t *names = set_label(p, &UI_FONT_16, 0x8a96a2, 0, 34,
                               "Charge\nBattery\nCurrent\nUSB\n"
                               "Temperature\nCharging for");
 
   lv_obj_set_style_text_line_space(names, 3, 0);
-  l[1] = set_label(p, &lv_font_montserrat_16, 0xe8eef4, 112, 34, "");
+  l[1] = set_label(p, &UI_FONT_16, 0xe8eef4, 112, 34, "");
   lv_obj_set_style_text_line_space(l[1], 3, 0);
-  set_hint(p, 182, "Charges from USB power. A flat battery is woken "
+  set_hint(p, SCR_SMALL ? 156 : 182,
+                   SCR_SMALL ? "Charges from USB power." :
+                   "Charges from USB power. A flat battery is woken "
                    "with 50 mA first.");
   battery_tick(owned_timer(l[0], battery_tick, 1000, l));
 }
@@ -3097,7 +3624,7 @@ static void set_page_battery(lv_obj_t *p)
 
 static void set_page_about(lv_obj_t *p)
 {
-  lv_obj_t *label = set_label(p, &lv_font_montserrat_14, 0xd0d8e0, 0, 0, "");
+  lv_obj_t *label = set_label(p, &UI_FONT_14, 0xd0d8e0, 0, 0, "");
 
   lv_obj_set_width(label, SET_W - 4);
   lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
@@ -3145,6 +3672,12 @@ static void set_show(int page)
     }
 
   lv_obj_clean(g_set.panel);
+  if (SCR_SMALL)
+    {
+      lv_label_set_text(g_set.title, g_set_names[page]);
+      lv_obj_scroll_to_y(g_set.panel, 0, LV_ANIM_OFF);
+    }
+
   build[page](g_set.panel);
 }
 
@@ -3157,10 +3690,10 @@ static void set_nav_cb(lv_event_t *e)
 static void open_settings_page(int page)
 {
   lv_obj_t *scr = app_screen(lv_color_hex(0x1b1f24));
-  lv_obj_t *title = set_label(scr, &lv_font_montserrat_24, 0xffffff, 12, 8,
+  lv_obj_t *title = set_label(scr, &UI_FONT_24, 0xffffff, 12, 8,
                               LV_SYMBOL_SETTINGS " Settings");
 
-  (void)title;
+  g_set.title = title;
   for (int i = 0; i < SET_NPAGES; i++)
     {
       lv_obj_t *b = lv_button_create(scr);
@@ -3175,8 +3708,16 @@ static void open_settings_page(int page)
       lv_obj_set_style_pad_left(b, 8, 0);
       lv_obj_add_event_cb(b, set_nav_cb, LV_EVENT_CLICKED,
                           (void *)(intptr_t)i);
-      lv_label_set_text(l, g_set_names[i]);
-      lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+      if (SCR_SMALL)
+        {
+          lv_label_set_text_fmt(l, "%.3s", g_set_names[i]);  /* the icon */
+        }
+      else
+        {
+          lv_label_set_text(l, g_set_names[i]);
+        }
+
+      lv_obj_set_style_text_font(l, &UI_FONT_14, 0);
       lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
       g_set.nav[i] = b;
     }
@@ -3185,7 +3726,15 @@ static void open_settings_page(int page)
   lv_obj_remove_style_all(g_set.panel);
   lv_obj_set_pos(g_set.panel, SET_X, 50);
   lv_obj_set_size(g_set.panel, SET_W, SCR_H - 54);
-  lv_obj_remove_flag(g_set.panel, LV_OBJ_FLAG_SCROLLABLE);
+  if (SCR_SMALL)
+    {
+      lv_obj_set_scroll_dir(g_set.panel, LV_DIR_VER);
+    }
+  else
+    {
+      lv_obj_remove_flag(g_set.panel, LV_OBJ_FLAG_SCROLLABLE);
+    }
+
   set_show(page);
 }
 
@@ -3205,11 +3754,16 @@ static void open_about(void)
 
 #ifdef CONFIG_EXAMPLES_NUVIGPS
 
-#define GPS_TOP     66                   /* content starts below the status */
+#define GPS_TOP     (SCR_SMALL ? 60 : 66)                   /* content starts below the status */
 #define GPS_NBAR    12
-#define SKY_CX      116
-#define SKY_CY      168
-#define SKY_R       84
+#define SKY_CX      (SCR_SMALL ? 88 : 116)
+#define SKY_CY      (SCR_SMALL ? 149 : 168)
+#define SKY_R       (SCR_SMALL ? 72 : 84)
+#define SKY_TX      (SCR_SMALL ? 178 : 252)  /* legend */
+#define SIG_X(i)    (SCR_SMALL ? 9 + 26 * (i) : 14 + 38 * (i))
+#define SIG_W       (SCR_SMALL ? 22 : 30)
+#define SIG_Y       (SCR_SMALL ? 214 : 246)  /* bottom of the bars */
+#define SIG_H       (SCR_SMALL ? 120 : 150)  /* 50 dB-Hz */
 
 
 static struct gnav g_gsnap;
@@ -3370,11 +3924,11 @@ static void gps_update_bars(const struct gnav *n)
       if (i < m)
         {
           const struct gnav_sat *s = &n->sat[idx[i]];
-          int h = s->cn0 * 3;            /* 50 dB-Hz = 150 px */
+          int h = s->cn0 * SIG_H / 50;
 
-          if (h > 150)
+          if (h > SIG_H)
             {
-              h = 150;
+              h = SIG_H;
             }
 
           if (h < 3)
@@ -3382,7 +3936,7 @@ static void gps_update_bars(const struct gnav *n)
               h = 3;
             }
 
-          lv_obj_set_pos(g_gu.bar[i], 14 + 38 * i, 246 - h);
+          lv_obj_set_pos(g_gu.bar[i], SIG_X(i), SIG_Y - h);
           lv_obj_set_height(g_gu.bar[i], h);
           lv_obj_set_style_bg_color(g_gu.bar[i],
                                     lv_color_hex(gps_satcolor(s)), 0);
@@ -3434,12 +3988,14 @@ static void gps_update_sky(const struct gnav *n)
   if (shown == 0)
     {
       lv_label_set_text(g_gu.skyinfo,
-                        "Satellites appear here\n"
-                        "after the first fix.");
+                        "Satellites appear\n"
+                        "here after the\n"
+                        "first fix.");
     }
   else
     {
       lv_label_set_text_fmt(g_gu.skyinfo,
+                            SCR_SMALL ? "%d in view\n%d used in the fix" :
                             "%d satellites with orbits\n%d used in the fix",
                             shown, used);
     }
@@ -3637,14 +4193,16 @@ static void gps_tick(lv_timer_t *t)
     }
   else if (n->fix.valid)
     {
-      lv_label_set_text_fmt(g_gu.status, LV_SYMBOL_OK " 3D fix: %d satellites, "
-                            "~%.0f m", n->fix.nsv, n->fix.hdop * 6.0f);
+      lv_label_set_text_fmt(g_gu.status, SCR_SMALL ?
+                            LV_SYMBOL_OK " 3D fix: %d sats, ~%.0f m" :
+                            LV_SYMBOL_OK " 3D fix: %d satellites, ~%.0f m", n->fix.nsv, n->fix.hdop * 6.0f);
       col = 0x30c060;
     }
   else if (trk > 0)
     {
-      lv_label_set_text_fmt(g_gu.status, "Tracking %d - a fix needs 4 with "
-                            "orbit data", trk);
+      lv_label_set_text_fmt(g_gu.status, SCR_SMALL ? "Tracking %d, a fix needs 4" :
+                            "Tracking %d - a fix needs 4 with orbit data",
+                            trk);
       col = 0xe0b020;
     }
   else
@@ -3668,8 +4226,8 @@ static void gps_tick(lv_timer_t *t)
 
 /* ---- Globe view ------------------------------------------------------- */
 
-#define GLOBE_W   480
-#define GLOBE_H   206
+#define GLOBE_W   SCR_W
+#define GLOBE_H   (SCR_SMALL ? 148 : 206)
 
 static uint16_t g_globe_buf[GLOBE_W * GLOBE_H] __attribute__((aligned(4)));
 
@@ -3785,8 +4343,8 @@ static void globe_touch_cb(lv_event_t *e)
 
 #define ZOOM_TURN_MS   1600
 #define ZOOM_DIVE_MS   2200
-#define ZOOM_R0        64.0f
-#define ZOOM_R1        640.0f
+#define ZOOM_R0        (SCR_SMALL ? 50.0f : 64.0f)
+#define ZOOM_R1        (SCR_SMALL ? 500.0f : 640.0f)
 
 static uint32_t now_ms(void)
 {
@@ -3891,7 +4449,8 @@ static void zoom_frame(lv_timer_t *tm)
               lv_label_set_text_fmt(g_gu.zline1, "%.5f%s %c   %.5f%s %c",
                                     fabs(f->lat), "\xc2\xb0", f->lat >= 0 ? 'N' : 'S',
                                     fabs(f->lon), "\xc2\xb0", f->lon >= 0 ? 'E' : 'W');
-              lv_label_set_text_fmt(g_gu.zline2, "%.0f m   %d satellites   ~%.0f m   %s",
+              lv_label_set_text_fmt(g_gu.zline2, SCR_SMALL ? "%.0f m  %d sats  ~%.0f m  %s" :
+                                    "%.0f m   %d satellites   ~%.0f m   %s",
                                     f->alt, f->nsv, f->hdop * 6.0f, tb + 11);
               g_gu.drawn_epochs = g_gsnap.epochs;
             }
@@ -3940,23 +4499,24 @@ static void zoom_build(lv_obj_t *zv)
                        LV_COLOR_FORMAT_RGB565);
   lv_obj_set_pos(g_gu.zcanvas, 0, GPS_TOP);
 
-  g_gu.zwait = gps_label(zv, &lv_font_montserrat_16, 0xb0bcc8);
+  g_gu.zwait = gps_label(zv, &UI_FONT_16, 0xb0bcc8);
   lv_label_set_text(g_gu.zwait, "Waiting for a position fix...");
-  lv_obj_set_pos(g_gu.zwait, 14, 240);
+  lv_obj_set_pos(g_gu.zwait, 14, SCR_H - 30);
 
   g_gu.zcard = lv_obj_create(zv);
   lv_obj_remove_flag(g_gu.zcard, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_size(g_gu.zcard, 464, 58);
-  lv_obj_set_pos(g_gu.zcard, 8, 208);
+  lv_obj_set_size(g_gu.zcard, SCR_W - 16, 58);
+  lv_obj_set_pos(g_gu.zcard, 8, SCR_H - 64);
   lv_obj_set_style_bg_color(g_gu.zcard, lv_color_hex(0x0c1218), 0);
   lv_obj_set_style_bg_opa(g_gu.zcard, LV_OPA_80, 0);
   lv_obj_set_style_border_color(g_gu.zcard, lv_color_hex(0x2f7fd0), 0);
   lv_obj_set_style_border_width(g_gu.zcard, 1, 0);
   lv_obj_set_style_radius(g_gu.zcard, 8, 0);
   lv_obj_set_style_pad_all(g_gu.zcard, 6, 0);
-  g_gu.zline1 = gps_label(g_gu.zcard, &lv_font_montserrat_20, 0xffffff);
+  g_gu.zline1 = gps_label(g_gu.zcard, SCR_SMALL ? &UI_FONT_16 :
+                          &UI_FONT_20, 0xffffff);
   lv_obj_set_pos(g_gu.zline1, 2, 0);
-  g_gu.zline2 = gps_label(g_gu.zcard, &lv_font_montserrat_14, 0xb0bcc8);
+  g_gu.zline2 = gps_label(g_gu.zcard, &UI_FONT_14, 0xb0bcc8);
   lv_obj_set_pos(g_gu.zline2, 2, 26);
 
   lv_obj_t *rb = lv_button_create(g_gu.zcard);
@@ -3983,8 +4543,8 @@ static void globe_chip(lv_obj_t *parent, const char *text, int x,
 {
   lv_obj_t *b = lv_button_create(parent);
 
-  lv_obj_set_size(b, 92, 26);
-  lv_obj_set_pos(b, x, 242);
+  lv_obj_set_size(b, SCR_SMALL ? 74 : 92, 26);
+  lv_obj_set_pos(b, x, SCR_H - 30);
   lv_obj_add_flag(b, LV_OBJ_FLAG_CHECKABLE);
   lv_obj_set_style_bg_color(b, lv_color_hex(0x2a3440), 0);
   lv_obj_set_style_bg_color(b, lv_color_hex(0x2f7fd0), LV_STATE_CHECKED);
@@ -3997,7 +4557,7 @@ static void globe_chip(lv_obj_t *parent, const char *text, int x,
 
   lv_obj_add_event_cb(b, globe_chip_cb, LV_EVENT_VALUE_CHANGED, flag);
   lv_obj_t *l = lv_label_create(b);
-  lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(l, &UI_FONT_14, 0);
   lv_label_set_text(l, text);
   lv_obj_center(l);
 }
@@ -4008,7 +4568,7 @@ static void globe_build(lv_obj_t *gv)
   g_gu.gv.h = GLOBE_H;
   g_gu.gv.cx = GLOBE_W / 2;
   g_gu.gv.cy = GLOBE_H / 2;
-  g_gu.gv.r = 64;
+  g_gu.gv.r = (int)ZOOM_R0;
   g_gu.gv.lon0 = -100.0f;
   g_gu.gv.tilt = 25.0f;
   g_gu.gv.show_tracked = 1;
@@ -4027,29 +4587,31 @@ static void globe_build(lv_obj_t *gv)
 
   for (int p = 1; p < GNAV_NSAT; p++)
     {
-      g_gu.globelbl[p] = gps_label(gv, &lv_font_montserrat_14, 0xc8d4e0);
+      g_gu.globelbl[p] = gps_label(gv, &UI_FONT_14, 0xc8d4e0);
       lv_label_set_text_fmt(g_gu.globelbl[p], "%d", p);
       lv_obj_add_flag(g_gu.globelbl[p], LV_OBJ_FLAG_HIDDEN);
     }
 
-  g_gu.globeinfo = gps_label(gv, &lv_font_montserrat_14, 0x708090);
+  g_gu.globeinfo = gps_label(gv, &UI_FONT_14, 0x708090);
   lv_label_set_text(g_gu.globeinfo, "drag to turn, tap to pause");
-  lv_obj_set_pos(g_gu.globeinfo, 8, 222);
+  lv_obj_set_pos(g_gu.globeinfo, 8, SCR_H - 50);
 
   lv_obj_t *tb = lv_button_create(gv);
-  lv_obj_set_size(tb, 80, 26);
-  lv_obj_set_pos(tb, 8, 242);
+  lv_obj_set_size(tb, SCR_SMALL ? 66 : 80, 26);
+  lv_obj_set_pos(tb, SCR_SMALL ? 4 : 8, SCR_H - 30);
   lv_obj_set_style_bg_color(tb, lv_color_hex(0x2a3440), 0);
   lv_obj_set_style_pad_all(tb, 0, 0);
   lv_obj_add_event_cb(tb, tour_chip_cb, LV_EVENT_CLICKED, NULL);
   lv_obj_t *tl = lv_label_create(tb);
-  lv_obj_set_style_text_font(tl, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(tl, &UI_FONT_14, 0);
   lv_label_set_text(tl, LV_SYMBOL_PLAY " Tour");
   lv_obj_center(tl);
 
-  globe_chip(gv, "Tracked", 184, &g_gu.gv.show_tracked);
-  globe_chip(gv, "Untracked", 282, &g_gu.gv.show_untracked);
-  globe_chip(gv, "Range rings", 380, &g_gu.gv.show_rings);
+  globe_chip(gv, "Tracked", SCR_SMALL ? 86 : 184, &g_gu.gv.show_tracked);
+  globe_chip(gv, SCR_SMALL ? "Others" : "Untracked",
+             SCR_SMALL ? 164 : 282, &g_gu.gv.show_untracked);
+  globe_chip(gv, SCR_SMALL ? "Rings" : "Range rings",
+             SCR_SMALL ? 242 : 380, &g_gu.gv.show_rings);
 }
 
 static void open_gps(void)
@@ -4063,26 +4625,29 @@ static void open_gps(void)
   memset(&g_gu, 0, sizeof(g_gu));
   gps_apply();                             /* keeps running in the background */
 
-  lv_obj_t *title = gps_label(scr, &lv_font_montserrat_24, 0xffffff);
-  lv_label_set_text(title, LV_SYMBOL_GPS " GPS");
+  lv_obj_t *title = gps_label(scr, &UI_FONT_24, 0xffffff);
+  lv_label_set_text(title, SCR_SMALL ? "" : LV_SYMBOL_GPS " GPS");
   lv_obj_set_pos(title, 10, 8);
 
   if (gps_simulating())                    /* never mistake it for real data */
     {
-      lv_obj_t *sim = gps_label(scr, &lv_font_montserrat_14, 0x101010);
+      lv_obj_t *sim = gps_label(scr, &UI_FONT_14, 0x101010);
       lv_label_set_text(sim, "SIMULATED");
       lv_obj_set_style_bg_opa(sim, LV_OPA_COVER, 0);
       lv_obj_set_style_bg_color(sim, lv_color_hex(0xffb030), 0);
       lv_obj_set_style_pad_hor(sim, 4, 0);
       lv_obj_set_style_radius(sim, 3, 0);
-      lv_obj_align(sim, LV_ALIGN_TOP_RIGHT, -8, 46);
+      lv_obj_align(sim, LV_ALIGN_TOP_RIGHT, SCR_SMALL ? -3 : -8,
+                   SCR_SMALL ? 43 : 46);
     }
 
   for (int i = 0; i < 5; i++)
     {
       lv_obj_t *b = lv_button_create(scr);
-      lv_obj_set_size(b, 56, 34);
-      lv_obj_set_pos(b, 106 + 60 * i, 3);
+      lv_obj_set_size(b, SCR_SMALL ? 47 : 56, 34);
+      lv_obj_set_pos(b, SCR_SMALL ? 3 + 49 * i : 106 + 60 * i, 3);
+      lv_obj_set_style_text_font(b, SCR_SMALL ? &UI_FONT_14 :
+                                 LV_FONT_DEFAULT, 0);
       lv_obj_set_style_pad_hor(b, 2, 0);
       lv_obj_add_flag(b, LV_OBJ_FLAG_CHECKABLE);
       lv_obj_set_style_bg_color(b, lv_color_hex(0x2a3440), 0);
@@ -4096,13 +4661,14 @@ static void open_gps(void)
       lv_obj_t *v = lv_obj_create(scr);
       lv_obj_remove_style_all(v);
       lv_obj_remove_flag(v, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-      lv_obj_set_size(v, SCR_W, 272);
+      lv_obj_set_size(v, SCR_W, SCR_H);
       lv_obj_set_pos(v, 0, 0);
       g_gu.view[i] = v;
     }
 
-  g_gu.status = gps_label(scr, &lv_font_montserrat_16, 0xd0d8e0);
-  lv_obj_set_pos(g_gu.status, 12, 44);
+  g_gu.status = gps_label(scr, SCR_SMALL ? &UI_FONT_14 :
+                          &UI_FONT_16, 0xd0d8e0);
+  lv_obj_set_pos(g_gu.status, 12, SCR_SMALL ? 41 : 44);
   lv_label_set_text(g_gu.status, "");
 
   /* Signal view: bars (C/N0, 0-50 dB-Hz) */
@@ -4111,27 +4677,28 @@ static void open_gps(void)
   zoom_build(g_gu.view[1]);
 
   lv_obj_t *sv = g_gu.view[2];
-  gps_box(sv, 10, 247, 460, 1, 0x3a4450);
+  gps_box(sv, 10, SIG_Y + 1, SCR_W - 20, 1, 0x3a4450);
   for (int i = 0; i < GPS_NBAR; i++)
     {
-      g_gu.bar[i] = gps_box(sv, 14 + 38 * i, 243, 30, 3, 0x4a5868);
+      g_gu.bar[i] = gps_box(sv, SIG_X(i), SIG_Y - 3, SIG_W, 3, 0x4a5868);
       lv_obj_set_style_radius(g_gu.bar[i], 3, 0);
-      g_gu.barprn[i] = gps_label(sv, &lv_font_montserrat_14, 0xd0d8e0);
-      lv_obj_set_width(g_gu.barprn[i], 30);
+      g_gu.barprn[i] = gps_label(sv, &UI_FONT_14, 0xd0d8e0);
+      lv_obj_set_width(g_gu.barprn[i], SIG_W);
       lv_obj_set_style_text_align(g_gu.barprn[i], LV_TEXT_ALIGN_CENTER, 0);
-      lv_obj_set_pos(g_gu.barprn[i], 14 + 38 * i, 251);
-      g_gu.barval[i] = gps_label(sv, &lv_font_montserrat_14, 0x90a0b0);
+      lv_obj_set_pos(g_gu.barprn[i], SIG_X(i), SIG_Y + 5);
+      g_gu.barval[i] = gps_label(sv, &UI_FONT_14, 0x90a0b0);
       lv_obj_add_flag(g_gu.bar[i], LV_OBJ_FLAG_HIDDEN);
       lv_obj_add_flag(g_gu.barprn[i], LV_OBJ_FLAG_HIDDEN);
       lv_obj_add_flag(g_gu.barval[i], LV_OBJ_FLAG_HIDDEN);
     }
 
-  g_gu.bar_hint = gps_label(sv, &lv_font_montserrat_16, 0x90a0b0);
+  g_gu.bar_hint = gps_label(sv, &UI_FONT_16, 0x90a0b0);
   lv_label_set_text(g_gu.bar_hint, "Signal strength per satellite appears "
                     "here (dB-Hz).");
-  lv_obj_set_pos(g_gu.bar_hint, 12, 140);
-  g_gu.info = gps_label(sv, &lv_font_montserrat_14, 0x90a0b0);
-  lv_obj_set_width(g_gu.info, 456);
+  lv_obj_set_width(g_gu.bar_hint, SCR_W - 24);
+  lv_obj_set_pos(g_gu.bar_hint, 12, SCR_SMALL ? 110 : 140);
+  g_gu.info = gps_label(sv, &UI_FONT_14, 0x90a0b0);
+  lv_obj_set_width(g_gu.info, SCR_W - 24);
   lv_label_set_long_mode(g_gu.info, LV_LABEL_LONG_WRAP);
   lv_obj_set_pos(g_gu.info, 12, 66);
   lv_label_set_text(g_gu.info, "");
@@ -4158,7 +4725,7 @@ static void open_gps(void)
     static const int dx[4] = { 0, 1, 0, -1 }, dy[4] = { -1, 0, 1, 0 };
     for (int k = 0; k < 4; k++)
       {
-        lv_obj_t *l = gps_label(kv, &lv_font_montserrat_14, 0x90a0b0);
+        lv_obj_t *l = gps_label(kv, &UI_FONT_14, 0x90a0b0);
         lv_label_set_text_fmt(l, "%c", nesw[k]);
         lv_obj_set_pos(l, SKY_CX + dx[k] * (SKY_R + 10) - 4,
                        SKY_CY + dy[k] * (SKY_R + 10) - 8);
@@ -4169,15 +4736,15 @@ static void open_gps(void)
     {
       g_gu.dot[p] = gps_box(kv, 0, 0, 24, 24, 0x4a5868);
       lv_obj_set_style_radius(g_gu.dot[p], LV_RADIUS_CIRCLE, 0);
-      g_gu.dotlbl[p] = gps_label(g_gu.dot[p], &lv_font_montserrat_14,
+      g_gu.dotlbl[p] = gps_label(g_gu.dot[p], &UI_FONT_14,
                                  0xffffff);
       lv_label_set_text_fmt(g_gu.dotlbl[p], "%d", p);
       lv_obj_center(g_gu.dotlbl[p]);
       lv_obj_add_flag(g_gu.dot[p], LV_OBJ_FLAG_HIDDEN);
     }
 
-  g_gu.skyinfo = gps_label(kv, &lv_font_montserrat_14, 0xb0bcc8);
-  lv_obj_set_pos(g_gu.skyinfo, 252, 84);
+  g_gu.skyinfo = gps_label(kv, &UI_FONT_14, 0xb0bcc8);
+  lv_obj_set_pos(g_gu.skyinfo, SKY_TX, SCR_SMALL ? 66 : 84);
   {
     static const char *what[3] =
     {
@@ -4191,37 +4758,38 @@ static void open_gps(void)
 
     for (int k = 0; k < 3; k++)
       {
-        lv_obj_t *b = gps_box(kv, 252, 148 + 22 * k, 14, 14, cols[k]);
+        lv_obj_t *b = gps_box(kv, SKY_TX, (SCR_SMALL ? 124 : 148) + 22 * k, 14, 14, cols[k]);
         lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
-        lv_obj_t *l = gps_label(kv, &lv_font_montserrat_14, 0xb0bcc8);
+        lv_obj_t *l = gps_label(kv, &UI_FONT_14, 0xb0bcc8);
         lv_label_set_text(l, what[k]);
-        lv_obj_set_pos(l, 274, 146 + 22 * k);
+        lv_obj_set_pos(l, SKY_TX + 20, (SCR_SMALL ? 122 : 146) + 22 * k);
       }
 
-    lv_obj_t *l = gps_label(kv, &lv_font_montserrat_14, 0x708090);
+    lv_obj_t *l = gps_label(kv, &UI_FONT_14, 0x708090);
     lv_label_set_text(l, "centre = overhead\nedge = horizon");
-    lv_obj_set_pos(l, 252, 222);
+    lv_obj_set_pos(l, SKY_TX, SCR_SMALL ? 196 : 222);
   }
 
   /* Position view */
 
   lv_obj_t *pv = g_gu.view[4];
-  g_gu.posbig = gps_label(pv, &lv_font_montserrat_24, 0xffffff);
-  lv_obj_set_pos(g_gu.posbig, 14, 74);
-  g_gu.posinfo = gps_label(pv, &lv_font_montserrat_16, 0xb0bcc8);
+  g_gu.posbig = gps_label(pv, &UI_FONT_24, 0xffffff);
+  lv_obj_set_pos(g_gu.posbig, 14, SCR_SMALL ? 64 : 74);
+  g_gu.posinfo = gps_label(pv, SCR_SMALL ? &UI_FONT_14 :
+                           &UI_FONT_16, 0xb0bcc8);
   lv_obj_set_style_text_line_space(g_gu.posinfo, 3, 0);
-  lv_obj_set_pos(g_gu.posinfo, 14, 140);
+  lv_obj_set_pos(g_gu.posinfo, 14, SCR_SMALL ? 128 : 140);
 
   g_gu.tourbadge = lv_button_create(scr);
   lv_obj_set_size(g_gu.tourbadge, 96, 22);
-  lv_obj_align(g_gu.tourbadge, LV_ALIGN_TOP_RIGHT, -104, 44);
+  lv_obj_align(g_gu.tourbadge, LV_ALIGN_TOP_RIGHT, SCR_SMALL ? -4 : -104, SCR_SMALL ? 62 : 44);
   lv_obj_set_style_bg_color(g_gu.tourbadge, lv_color_hex(0x2f7fd0), 0);
   lv_obj_set_style_pad_all(g_gu.tourbadge, 0, 0);
   lv_obj_set_style_radius(g_gu.tourbadge, 3, 0);
   lv_obj_add_event_cb(g_gu.tourbadge, tour_badge_cb, LV_EVENT_CLICKED, NULL);
   {
     lv_obj_t *l = lv_label_create(g_gu.tourbadge);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_font(l, &UI_FONT_14, 0);
     lv_label_set_text(l, "TOUR " LV_SYMBOL_STOP);
     lv_obj_center(l);
   }
@@ -4300,11 +4868,11 @@ static lv_obj_t *tile_button(lv_obj_t *parent, const struct tile_s *t,
   lv_obj_add_event_cb(b, tile_cb, LV_EVENT_CLICKED, (void *)t);
 
   lv_obj_t *icon = lv_label_create(b);
-  lv_obj_set_style_text_font(icon, &lv_font_montserrat_24, 0);
+  lv_obj_set_style_text_font(icon, &UI_FONT_24, 0);
   lv_label_set_text(icon, t->icon);
 
   lv_obj_t *name = lv_label_create(b);
-  lv_obj_set_style_text_font(name, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(name, &UI_FONT_20, 0);
   lv_label_set_text(name, t->name);
 
   if (stacked)
@@ -4314,22 +4882,314 @@ static lv_obj_t *tile_button(lv_obj_t *parent, const struct tile_s *t,
     }
   else
     {
-      lv_obj_align(icon, LV_ALIGN_LEFT_MID, 4, 0);
-      lv_obj_align(name, LV_ALIGN_LEFT_MID, 40, 0);
+      if (SCR_SMALL)
+        {
+          lv_obj_set_style_text_font(name, &UI_FONT_16, 0);
+        }
+
+      lv_obj_align(icon, LV_ALIGN_LEFT_MID, SCR_SMALL ? -10 : 4, 0);
+      lv_obj_align(name, LV_ALIGN_LEFT_MID, SCR_SMALL ? 22 : 40, 0);
     }
 
   return b;
 }
 
+/* Music (engine: mp3play.c) */
+
+#ifdef CONFIG_AUDIOUTILS_LIBMAD
+#define MU_ROWS   4
+#define MU_ROWH   28
+
+static struct
+{
+  lv_obj_t *row[MU_ROWS];
+  lv_obj_t *page;
+  lv_obj_t *title;
+  lv_obj_t *artist;
+  lv_obj_t *bar;
+  lv_obj_t *time;
+  lv_obj_t *play;
+  lv_obj_t *vol;
+  int       top;
+  int       shown;                               /* index last marked */
+  bool      drag;
+} g_mu;
+
+static void mu_list(void)
+{
+  struct mp3_status st;
+  int n = mp3_count();
+
+  mp3_get(&st);
+  g_mu.shown = st.index;
+  for (int i = 0; i < MU_ROWS; i++)
+    {
+      int k = g_mu.top + i;
+      char name[96] = "";
+
+      if (k < n)
+        {
+          mp3_name(k, name, sizeof(name));
+          lv_obj_remove_flag(g_mu.row[i], LV_OBJ_FLAG_HIDDEN);
+        }
+      else
+        {
+          lv_obj_add_flag(g_mu.row[i], LV_OBJ_FLAG_HIDDEN);
+        }
+
+      lv_label_set_text(lv_obj_get_child(g_mu.row[i], 0), name);
+      lv_obj_set_style_bg_color(g_mu.row[i], lv_color_hex(k == st.index ?
+                                0x2a6fd0 : 0x232a30), 0);
+    }
+
+  if (n > 0)
+    {
+      lv_label_set_text_fmt(g_mu.page, "%d-%d of %d", g_mu.top + 1,
+                            LV_MIN(g_mu.top + MU_ROWS, n), n);
+    }
+}
+
+static void mu_tick(lv_timer_t *t)
+{
+  struct mp3_status st;
+  uint32_t s;
+  uint32_t l;
+
+  mp3_get(&st);
+  if (st.index != g_mu.shown)
+    {
+      if (st.index >= 0)
+        {
+          g_mu.top = st.index / MU_ROWS * MU_ROWS;
+        }
+
+      mu_list();
+    }
+
+  if (st.error[0] != '\0')
+    {
+      lv_label_set_text(g_mu.title, st.error);
+      lv_label_set_text(g_mu.artist, "");
+    }
+  else if (st.index >= 0)
+    {
+      if (strcmp(lv_label_get_text(g_mu.title), st.title) != 0)
+        {
+          lv_label_set_text(g_mu.title, st.title);
+        }
+
+      if (strcmp(lv_label_get_text(g_mu.artist), st.artist) != 0)
+        {
+          lv_label_set_text(g_mu.artist, st.artist);
+        }
+    }
+
+  lv_label_set_text(g_mu.play, st.active && !st.paused ? LV_SYMBOL_PAUSE :
+                    LV_SYMBOL_PLAY);
+  if (!g_mu.drag)
+    {
+      s = st.pos_ms / 1000;
+      l = st.len_ms / 1000;
+      lv_slider_set_value(g_mu.bar, st.len_ms > 0 ? (int)((uint64_t)
+                          st.pos_ms * 1000 / st.len_ms) : 0, LV_ANIM_OFF);
+      lv_label_set_text_fmt(g_mu.time, "%d:%02d / %d:%02d", (int)(s / 60),
+                            (int)(s % 60), (int)(l / 60), (int)(l % 60));
+    }
+}
+
+static void mu_row_cb(lv_event_t *e)
+{
+  mp3_start(g_mu.top + (int)(intptr_t)lv_event_get_user_data(e));
+  mu_tick(NULL);
+}
+
+static void mu_page_cb(lv_event_t *e)
+{
+  int top = g_mu.top + (int)(intptr_t)lv_event_get_user_data(e) * MU_ROWS;
+
+  if (top >= 0 && top < mp3_count())
+    {
+      g_mu.top = top;
+      mu_list();
+    }
+}
+
+static void mu_play_cb(lv_event_t *e)
+{
+  struct mp3_status st;
+
+  mp3_get(&st);
+  if (st.active)
+    {
+      mp3_pause(!st.paused);
+    }
+  else
+    {
+      mp3_start(st.index >= 0 ? st.index : g_mu.top);
+    }
+
+  mu_tick(NULL);
+}
+
+static void mu_step_cb(lv_event_t *e)
+{
+  mp3_step((int)(intptr_t)lv_event_get_user_data(e));
+  mu_tick(NULL);
+}
+
+static void mu_vol_cb(lv_event_t *e)
+{
+  int v = g_volume_init + (int)(intptr_t)lv_event_get_user_data(e) * 10;
+
+  v = v < 0 ? 0 : v > 100 ? 100 : v;
+  g_volume_init = v;
+  snd_setvol(v);
+  lv_label_set_text_fmt(g_mu.vol, "%d", v / 10);
+  settings_save();
+}
+
+static void mu_shuffle_cb(lv_event_t *e)
+{
+  mp3_shuffle(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
+static void mu_seek_cb(lv_event_t *e)
+{
+  struct mp3_status st;
+
+  if (lv_event_get_code(e) == LV_EVENT_PRESSED)
+    {
+      g_mu.drag = true;
+    }
+  else                                           /* released or lost */
+    {
+      g_mu.drag = false;
+      mp3_get(&st);
+      mp3_seek((uint64_t)st.len_ms * lv_slider_get_value(g_mu.bar) / 1000);
+    }
+}
+
+static lv_obj_t *mu_btn(lv_obj_t *scr, int x, int y, int w, int h,
+                        const char *text, lv_event_cb_t cb, int arg)
+{
+  lv_obj_t *b = lv_button_create(scr);
+  lv_obj_t *l = lv_label_create(b);
+
+  lv_obj_set_pos(b, x, y);
+  lv_obj_set_size(b, w, h);
+  lv_obj_set_style_radius(b, 8, 0);
+  lv_obj_set_style_shadow_width(b, 0, 0);
+  lv_obj_set_style_pad_all(b, 2, 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x38424c), 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x2a6fd0), LV_STATE_CHECKED);
+  lv_obj_set_style_text_font(l, &UI_FONT_20, 0);
+  lv_label_set_text(l, text);
+  lv_obj_center(l);
+  lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)(intptr_t)arg);
+  return b;
+}
+
+static lv_obj_t *mu_label(lv_obj_t *scr, int x, int y, int w,
+                          const lv_font_t *font, uint32_t color)
+{
+  lv_obj_t *l = lv_label_create(scr);
+
+  lv_obj_set_pos(l, x, y);
+  lv_obj_set_width(l, w);
+  lv_obj_set_height(l, lv_font_get_line_height(font));
+  lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_text_font(l, font, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+  lv_label_set_text(l, "");
+  return l;
+}
+
+static void open_music(void)
+{
+  lv_obj_t *scr = app_screen(lv_color_hex(0x15191d));
+  const int cx = (SCR_W - 320) / 2;              /* 320 wide, centred */
+  lv_obj_t *b;
+  struct mp3_status st;
+  int n = mp3_scan();
+
+  mp3_get(&st);
+  b = mu_label(scr, 12, 10, 90, &UI_FONT_24, 0xffffff);
+  lv_label_set_text(b, LV_SYMBOL_AUDIO " Music");
+  g_mu.page = mu_label(scr, 106, 14, 100, &UI_FONT_14, 0x9aa4ae);
+  g_mu.drag = false;
+  g_mu.top = st.index > 0 ? st.index / MU_ROWS * MU_ROWS : 0;
+
+  b = mu_btn(scr, 212, 6, 38, 32, LV_SYMBOL_SHUFFLE, mu_shuffle_cb, 0);
+  lv_obj_add_flag(b, LV_OBJ_FLAG_CHECKABLE);
+  if (st.shuffle)
+    {
+      lv_obj_add_state(b, LV_STATE_CHECKED);
+    }
+
+  for (int i = 0; i < MU_ROWS; i++)
+    {
+      b = mu_btn(scr, 8, 46 + i * MU_ROWH, SCR_W - 60, MU_ROWH - 2, "",
+                 mu_row_cb, i);
+      lv_obj_t *l = lv_obj_get_child(b, 0);
+
+      lv_obj_set_style_radius(b, 4, 0);
+      lv_obj_set_style_text_font(l, &UI_FONT_16, 0);
+      lv_obj_set_size(l, SCR_W - 76, lv_font_get_line_height(&UI_FONT_16));
+      lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+      g_mu.row[i] = b;
+    }
+
+  mu_btn(scr, SCR_W - 46, 46, 40, 2 * MU_ROWH - 2, LV_SYMBOL_UP,
+         mu_page_cb, -1);
+  mu_btn(scr, SCR_W - 46, 46 + 2 * MU_ROWH, 40, 2 * MU_ROWH - 2,
+         LV_SYMBOL_DOWN, mu_page_cb, 1);
+
+  g_mu.title = mu_label(scr, 10, 160, SCR_W - 120, &UI_FONT_16, 0xffffff);
+  g_mu.artist = mu_label(scr, 10, 177, SCR_W - 20, &UI_FONT_14, 0x9aa4ae);
+  g_mu.time = mu_label(scr, SCR_W - 104, 161, 98, &UI_FONT_14, 0xd0d8e0);
+  lv_obj_set_style_text_align(g_mu.time, LV_TEXT_ALIGN_RIGHT, 0);
+  g_mu.bar = lv_slider_create(scr);
+  lv_obj_set_pos(g_mu.bar, 16, 195);
+  lv_obj_set_size(g_mu.bar, SCR_W - 32, 5);
+  lv_slider_set_range(g_mu.bar, 0, 1000);
+  lv_obj_set_style_pad_all(g_mu.bar, 3, LV_PART_KNOB);
+  lv_obj_add_event_cb(g_mu.bar, mu_seek_cb, LV_EVENT_PRESSED, NULL);
+  lv_obj_add_event_cb(g_mu.bar, mu_seek_cb, LV_EVENT_RELEASED, NULL);
+  lv_obj_add_event_cb(g_mu.bar, mu_seek_cb, LV_EVENT_PRESS_LOST, NULL);
+
+  mu_btn(scr, cx + 8, 206, 52, 32, LV_SYMBOL_PREV, mu_step_cb, -1);
+  b = mu_btn(scr, cx + 64, 206, 64, 32, LV_SYMBOL_PLAY, mu_play_cb, 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x2a9a58), 0);
+  g_mu.play = lv_obj_get_child(b, 0);
+  mu_btn(scr, cx + 132, 206, 52, 32, LV_SYMBOL_NEXT, mu_step_cb, 1);
+  mu_btn(scr, cx + 196, 206, 42, 32, LV_SYMBOL_MINUS, mu_vol_cb, -1);
+  g_mu.vol = mu_label(scr, cx + 240, 213, 28, &UI_FONT_20, 0xffffff);
+  lv_obj_set_style_text_align(g_mu.vol, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_text_fmt(g_mu.vol, "%d", g_volume_init / 10);
+  mu_btn(scr, cx + 270, 206, 42, 32, LV_SYMBOL_PLUS, mu_vol_cb, 1);
+
+  if (n == 0)
+    {
+      lv_label_set_text(g_mu.title, "No songs yet");
+      lv_label_set_text(g_mu.artist,
+                        "Copy .mp3 files to the SD card, any folder.");
+    }
+
+  mu_list();
+  mu_tick(owned_timer(scr, mu_tick, 500, NULL));
+}
+#endif
+
 /* Apps */
 
-static void open_powertest(void);
+static void open_powertest(void) __attribute__((unused));
 #ifdef CONFIG_EXAMPLES_NUVIBT
 static void open_solar(void);
 #endif
 #ifdef CONFIG_NET_SLIP
 static void open_net(void);
 static void open_weather(void);
+static void open_webcams(void);
 #endif
 #if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
 static void open_myapps(void);
@@ -4339,13 +5199,22 @@ static const struct tile_s g_apps[] =
 {
   { LV_SYMBOL_EDIT,      "Paint",       0xd9623b, open_paint },
   { LV_SYMBOL_DRIVE,     "Files",       0x2a8fa0, open_files },
+#ifdef CONFIG_AUDIOUTILS_LIBMAD
+  { LV_SYMBOL_AUDIO,     "Music",       0xb0407a, open_music },
+#else
   { LV_SYMBOL_IMAGE,     "LVGL demo",   0x6a5ad0, open_widgets },
+#endif
+#ifndef CONFIG_ARCH_CHIP_OMAP16XX                /* no /dev/power yet */
   { LV_SYMBOL_CHARGE,    "Power test",  0x8a7a20, open_powertest },
+#else
+  { LV_SYMBOL_PLUS,      "Touch test",  0x8a7a20, open_touchtest },
+#endif
 #ifdef CONFIG_EXAMPLES_NUVIBT
   { LV_SYMBOL_CHARGE,    "Solar",       0x278a52, open_solar },
 #endif
 #ifdef CONFIG_NET_SLIP
   { LV_SYMBOL_TINT,      "Weather",     0x1a82c4, open_weather },
+  { LV_SYMBOL_IMAGE,     "Webcams",     0x7a55b8, open_webcams },
 #endif
 #if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
   { LV_SYMBOL_SD_CARD,   "My Apps",     0x2d8a68, open_myapps },
@@ -4414,6 +5283,11 @@ static void open_weather(void)
   weather_build(app_screen(lv_color_hex(0x102840)), g_imperial,
                 utcoff_at(time(NULL)));
 }
+
+static void open_webcams(void)
+{
+  webcams_build(app_screen(lv_color_black()), SCR_W, SCR_H);
+}
 #endif
 #if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
 static int plugin_get_utcoff(void)
@@ -4467,13 +5341,13 @@ static void open_apps(void)
   lv_obj_t *title = lv_label_create(scr);
   const int n = sizeof(g_apps) / sizeof(g_apps[0]);
   const int gap = 10;
-  const int rows = n > 4 ? 2 : 1;
+  const int rows = n > 4 || SCR_SMALL ? 2 : 1;
   const int cols = (n + rows - 1) / rows;
   const int tw = (SCR_W - (cols + 1) * gap) / cols;
   const int th = (SCR_H - 56 - (rows + 1) * gap) / rows;
 
   lv_obj_set_style_text_color(title, lv_color_white(), 0);
-  lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
+  lv_obj_set_style_text_font(title, &UI_FONT_24, 0);
   lv_label_set_text(title, LV_SYMBOL_LIST " Apps");
   lv_obj_set_pos(title, 12, 10);
 
@@ -4502,6 +5376,7 @@ static const struct tile_s g_named[] =
   { NULL, "net",       0, open_net },
   { NULL, "network",   0, open_net },
   { NULL, "weather",   0, open_weather },
+  { NULL, "webcams",   0, open_webcams },
 #endif
 #if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
   { NULL, "myapps",    0, open_myapps },
@@ -4510,6 +5385,9 @@ static const struct tile_s g_named[] =
   { NULL, "settings",  0, open_settings },
   { NULL, "system",    0, open_about },
   { NULL, "about",     0, open_about },
+#ifdef CONFIG_AUDIOUTILS_LIBMAD
+  { NULL, "music",     0, open_music },
+#endif
   { NULL, "paint",     0, open_paint },
   { NULL, "files",     0, open_files },
   { NULL, "calibrate", 0, open_calibrate },
@@ -4626,6 +5504,13 @@ static void snd_play(const int16_t *buf, int n)
     {
       return;
     }
+
+#ifdef CONFIG_AUDIOUTILS_LIBMAD
+  if (mp3_active())                      /* no clicks into the music */
+    {
+      return;
+    }
+#endif
 
   snd_open();
   if (g_audio >= 0)
@@ -4821,8 +5706,10 @@ static uint32_t g_off_t0;
 
 static void power_off_now(void)
 {
-  int fd = open("/dev/power", O_WRONLY);
+  int fd;
 
+  paint_sync();
+  fd = open("/dev/power", O_WRONLY);
   printf("home: power off\n");
   if (fd >= 0)
     {
@@ -4864,7 +5751,7 @@ static void power_off(void)
   lv_obj_add_flag(g_offscr, LV_OBJ_FLAG_CLICKABLE);     /* swallow taps */
   lv_obj_t *l = lv_label_create(g_offscr);
   lv_obj_set_style_text_color(l, lv_color_hex(0xc0c8d0), 0);
-  lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(l, &UI_FONT_20, 0);
   lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_text(l, LV_SYMBOL_POWER "  Off\n\n"
                     "Unplug USB to switch off completely.\n"
@@ -4939,7 +5826,7 @@ static void lowbat_show(int secs)
       lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
       label = lv_label_create(box);
       lv_obj_set_style_text_color(label, lv_color_white(), 0);
-      lv_obj_set_style_text_font(label, &lv_font_montserrat_20, 0);
+      lv_obj_set_style_text_font(label, &UI_FONT_20, 0);
       lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
       lv_obj_center(label);
       printf("home: battery low, off in %d s\n", secs);
@@ -5101,7 +5988,8 @@ static void dash_gps(void)
       lv_obj_set_style_bg_color(g_d.dot, lv_color_hex(dot), 0);
       lv_label_set_text(g_d.stat, "Indoor mode");
       lv_label_set_text(g_d.pos, "GPS is off");
-      lv_label_set_text(g_d.info, "Tap here for GPS settings.");
+      lv_label_set_text(g_d.info, SCR_SMALL ? "Tap to change" :
+                        "Tap here for GPS settings.");
       return;
     }
 
@@ -5139,10 +6027,14 @@ static void dash_gps(void)
       if (n->fix.valid)
         {
           dot = 0x30c060;
-          lv_label_set_text_fmt(g_d.stat, "Position fix, %d satellites",
+          lv_label_set_text_fmt(g_d.stat, SCR_SMALL ? "Fix, %d satellites" :
+                                "Position fix, %d satellites",
                                 f->nsv);
-          lv_label_set_text_fmt(g_d.info, "%s%s%s %.0f %s, accuracy %.0f %s",
-                                sim, sep, sim[0] ? "altitude" : "Altitude",
+          lv_label_set_text_fmt(g_d.info, SCR_SMALL ? "%s%s%s %.0f %s, ~%.0f %s" :
+                                "%s%s%s %.0f %s, accuracy %.0f %s",
+                                SCR_SMALL ? "" : sim, SCR_SMALL ? "" : sep,
+                                SCR_SMALL ? "Alt." : sim[0] ? "altitude" :
+                                "Altitude",
                                 alt, u, acc, u);
         }
       else
@@ -5150,7 +6042,8 @@ static void dash_gps(void)
           int ago = (int)(n->tow - f->tow);
 
           dot = 0xe0b020;
-          lv_label_set_text_fmt(g_d.stat, "Fix lost, %d satellites",
+          lv_label_set_text_fmt(g_d.stat, SCR_SMALL ? "Fix lost (%d)" :
+                                "Fix lost, %d satellites",
                                 tracked);
           if (ago < 0)
             {
@@ -5159,13 +6052,17 @@ static void dash_gps(void)
 
           if (ago < 120)
             {
-              lv_label_set_text_fmt(g_d.info, "%s%s%s, %d s ago", sim, sep,
+              lv_label_set_text_fmt(g_d.info, SCR_SMALL ? "%.0s%.0s%.0s"
+                                    "Last fix %d s ago" :
+                                    "%s%s%s, %d s ago", sim, sep,
                                     sim[0] ? "last position" :
                                     "Last position", ago);
             }
           else
             {
-              lv_label_set_text_fmt(g_d.info, "%s%s%s, %d min ago", sim,
+              lv_label_set_text_fmt(g_d.info, SCR_SMALL ? "%.0s%.0s%.0s"
+                                    "Last fix %d min ago" :
+                                    "%s%s%s, %d min ago", sim,
                                     sep, sim[0] ? "last position" :
                                     "Last position", ago / 60);
             }
@@ -5174,11 +6071,14 @@ static void dash_gps(void)
   else
     {
       dot = tracked > 0 ? 0xe0b020 : 0x4a5868;
-      lv_label_set_text_fmt(g_d.stat, "Searching, %d satellite%s", tracked,
-                            tracked == 1 ? "" : "s");
+      lv_label_set_text_fmt(g_d.stat, SCR_SMALL ? "Searching (%d%s)" :
+                            "Searching, %d satellite%s", tracked,
+                            tracked == 1 || SCR_SMALL ? "" : "s");
       lv_label_set_text(g_d.pos, "No position yet");
-      lv_label_set_text(g_d.info, sim[0] ? "Simulated satellites (Indoor mode)"
-                                         : "Needs a clear view of the sky.");
+      lv_label_set_text(g_d.info, sim[0] ? SCR_SMALL ? "Simulated" :
+                                  "Simulated satellites (Indoor mode)" :
+                                  SCR_SMALL ? "Needs open sky" :
+                                  "Needs a clear view of the sky.");
     }
 
   lv_obj_set_style_bg_color(g_d.dot, lv_color_hex(dot), 0);
@@ -5226,7 +6126,7 @@ static void dash_clock(void)
   else
     {
       lv_label_set_text(g_d.time, "--:--");
-      lv_label_set_text(g_d.date, "Clock not set, waiting for GPS");
+      lv_label_set_text(g_d.date, "Waiting for GPS time");
     }
 }
 
@@ -5292,7 +6192,7 @@ static void home_tick(lv_timer_t *t)
 
   if (power_read(&pct, &ext, &p, &l, &mv))
     {
-      if (mv < 2000)                     /* no battery */
+      if (mv < 2000 || pct < 0)          /* no battery, or not known */
         {
           lv_label_set_text(g_bat, ext ? LV_SYMBOL_USB " USB" : "");
           lv_obj_set_style_text_color(g_bat, lv_color_hex(0xa0a8b0), 0);
@@ -5343,6 +6243,7 @@ static void home_tick(lv_timer_t *t)
 
 static void restart_cb(lv_event_t *e)
 {
+  paint_sync();
 #ifdef CONFIG_STA206X_FWUPDATE
   /* 1390: a plain reset is a warm restart that stays in the m5 monitor;
    * status 9 boots the installed region 0x0e image from flash (so a
@@ -5395,6 +6296,10 @@ static void power_off_cb(lv_event_t *e)
   power_off();
 }
 
+#define PMENU_W   LV_MIN(440, SCR_W - 12)
+#define PMENU_BW  ((PMENU_W - 48) / 2)
+#define PMENU_X2  (PMENU_W - 16 - PMENU_BW)
+
 static lv_obj_t *pmenu_button(lv_obj_t *panel, int x, int y,
                               const char *text, uint32_t color,
                               lv_event_cb_t cb)
@@ -5402,13 +6307,14 @@ static lv_obj_t *pmenu_button(lv_obj_t *panel, int x, int y,
   lv_obj_t *b = lv_button_create(panel);
   lv_obj_t *l = lv_label_create(b);
 
-  lv_obj_set_size(b, 196, 76);
+  lv_obj_set_size(b, PMENU_BW, 76);
   lv_obj_set_pos(b, x, y);
   lv_obj_set_style_radius(b, 12, 0);
   lv_obj_set_style_shadow_width(b, 0, 0);
   lv_obj_set_style_bg_color(b, lv_color_hex(color), 0);
   lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(l, SCR_SMALL ? &UI_FONT_16 :
+                             &UI_FONT_20, 0);
   lv_label_set_text(l, text);
   lv_obj_center(l);
   return b;
@@ -5424,7 +6330,7 @@ static void power_cb(lv_event_t *e)
       lv_msgbox_add_text(mb, "A software update is being installed.\n"
                              "Please wait until it is done.");
       lv_msgbox_add_close_button(mb);
-      lv_obj_set_width(mb, 400);
+      lv_obj_set_width(mb, LV_MIN(400, SCR_W - 16));
       lv_obj_center(mb);
       return;
     }
@@ -5444,7 +6350,7 @@ static void power_cb(lv_event_t *e)
   lv_obj_add_event_cb(g_pmenu, pmenu_cancel_cb, LV_EVENT_CLICKED, NULL);
 
   lv_obj_t *panel = lv_obj_create(g_pmenu);
-  lv_obj_set_size(panel, 440, 222);
+  lv_obj_set_size(panel, PMENU_W, 222);
   lv_obj_center(panel);
   lv_obj_set_style_radius(panel, 14, 0);
   lv_obj_set_style_border_width(panel, 0, 0);
@@ -5454,19 +6360,24 @@ static void power_cb(lv_event_t *e)
   lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);       /* not "outside" */
 
   lv_obj_t *t = lv_label_create(panel);
-  lv_obj_set_style_text_font(t, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(t, &UI_FONT_20, 0);
   lv_obj_set_style_text_color(t, lv_color_white(), 0);
   lv_label_set_text(t, LV_SYMBOL_POWER "  Power");
   lv_obj_set_pos(t, 16, 10);
 
-  pmenu_button(panel, 16, 44, LV_SYMBOL_POWER " Power off", 0xc0392b,
-               power_off_cb);
-  pmenu_button(panel, 228, 44, LV_SYMBOL_EYE_CLOSE " Screen off", 0x3a72d0,
+  lv_obj_t *off = pmenu_button(panel, 16, 44, LV_SYMBOL_POWER " Power off",
+                               0xc0392b, power_off_cb);
+  if (access("/dev/power", F_OK) != 0)
+    {
+      lv_obj_add_state(off, LV_STATE_DISABLED);        /* cannot, yet */
+    }
+
+  pmenu_button(panel, PMENU_X2, 44, LV_SYMBOL_EYE_CLOSE " Screen off", 0x3a72d0,
                screen_off_cb);
   lv_obj_t *c = pmenu_button(panel, 16, 132, "Cancel", 0x4a525c,
                              pmenu_cancel_cb);
   (void)c;
-  pmenu_button(panel, 228, 132, LV_SYMBOL_REFRESH " Restart", 0x4a525c,
+  pmenu_button(panel, PMENU_X2, 132, LV_SYMBOL_REFRESH " Restart", 0x4a525c,
                restart_cb);
 }
 
@@ -5498,7 +6409,7 @@ static const struct tile_s g_home_tiles[] =
 
 static void build_home(void)
 {
-  const int cw = 306;                       /* card width */
+  const int cw = SCR_W >= 480 ? 306 : 186;  /* card width */
   const int rx = 8 + cw + 8;                /* right column */
   const int rw = SCR_W - rx - 8;
 
@@ -5522,12 +6433,12 @@ static void build_home(void)
   lv_obj_add_event_cb(g_d.card, dash_card_cb, LV_EVENT_CLICKED, NULL);
 
   g_d.time = lv_label_create(g_d.card);
-  lv_obj_set_style_text_font(g_d.time, &lv_font_montserrat_48, 0);
+  lv_obj_set_style_text_font(g_d.time, &UI_FONT_48, 0);
   lv_obj_set_style_text_color(g_d.time, lv_color_white(), 0);
   lv_obj_set_pos(g_d.time, 16, 6);
 
   g_d.date = lv_label_create(g_d.card);
-  lv_obj_set_style_text_font(g_d.date, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(g_d.date, &UI_FONT_16, 0);
   lv_obj_set_style_text_color(g_d.date, lv_color_hex(0x9aa4ae), 0);
   lv_obj_set_pos(g_d.date, 18, 64);
 
@@ -5547,21 +6458,26 @@ static void build_home(void)
   lv_obj_set_size(g_d.dot, 12, 12);
 
   g_d.stat = lv_label_create(g_d.card);
-  lv_obj_set_style_text_font(g_d.stat, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(g_d.stat, &UI_FONT_16, 0);
   lv_obj_set_style_text_color(g_d.stat, lv_color_hex(0xd0d8e0), 0);
   lv_obj_set_pos(g_d.stat, 38, 111);
+#ifdef CONFIG_EXAMPLES_NUVIGPS
   lv_label_set_text(g_d.stat, "");
+#else
+  lv_label_set_text(g_d.stat, "No GPS yet");
+#endif
 
   g_d.pos = lv_label_create(g_d.card);
-  lv_obj_set_style_text_font(g_d.pos, &lv_font_montserrat_24, 0);
+  lv_obj_set_style_text_font(g_d.pos, SCR_SMALL ? &UI_FONT_20 :
+                             &UI_FONT_24, 0);
   lv_obj_set_style_text_color(g_d.pos, lv_color_white(), 0);
   lv_obj_set_pos(g_d.pos, 16, 140);
   lv_label_set_text(g_d.pos, "");
 
   g_d.info = lv_label_create(g_d.card);
-  lv_obj_set_style_text_font(g_d.info, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(g_d.info, &UI_FONT_16, 0);
   lv_obj_set_style_text_color(g_d.info, lv_color_hex(0x9aa4ae), 0);
-  lv_obj_set_pos(g_d.info, 18, 214);
+  lv_obj_set_pos(g_d.info, 18, SCR_SMALL ? 200 : 214);
   lv_obj_set_width(g_d.info, cw - 32);
   lv_label_set_long_mode(g_d.info, LV_LABEL_LONG_DOT);
   lv_label_set_text(g_d.info, "");
@@ -5569,14 +6485,15 @@ static void build_home(void)
   /* Right: power state + power button, then the three big buttons */
 
   g_bat = lv_label_create(g_home);
-  lv_obj_set_style_text_font(g_bat, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(g_bat, SCR_SMALL ? &UI_FONT_14 :
+                             &UI_FONT_16, 0);
   lv_obj_set_style_text_color(g_bat, lv_color_hex(0xa0a8b0), 0);
-  lv_obj_set_pos(g_bat, rx + 4, 15);
+  lv_obj_set_pos(g_bat, SCR_SMALL ? rx : rx + 4, 15);
   lv_label_set_text(g_bat, "");
 
   lv_obj_t *pwr = lv_button_create(g_home);
-  lv_obj_set_size(pwr, 48, 34);
-  lv_obj_set_pos(pwr, SCR_W - 8 - 48, 8);
+  lv_obj_set_size(pwr, SCR_SMALL ? 36 : 48, 34);
+  lv_obj_set_pos(pwr, SCR_W - 8 - (SCR_SMALL ? 36 : 48), 8);
   lv_obj_set_style_bg_color(pwr, lv_color_hex(0x7a2a2a), 0);
   lv_obj_set_style_shadow_width(pwr, 0, 0);
   lv_obj_set_style_radius(pwr, 10, 0);
@@ -5594,7 +6511,7 @@ static void build_home(void)
   for (int i = 0; i < nt; i++)
     {
       tile_button(g_home, &g_home_tiles[i], rx, ty + i * (th + gap), rw, th,
-                  false);
+                  SCR_SMALL && th > 70);
     }
 
   home_tick(lv_timer_create(home_tick, 1000, NULL));
@@ -5607,7 +6524,7 @@ static void build_home(void)
   lv_obj_set_style_bg_opa(g_toast, LV_OPA_80, 0);
   lv_obj_set_style_bg_color(g_toast, lv_color_black(), 0);
   lv_obj_set_style_text_color(g_toast, lv_color_white(), 0);
-  lv_obj_set_style_text_font(g_toast, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_font(g_toast, &UI_FONT_20, 0);
   lv_obj_set_style_pad_all(g_toast, 12, 0);
   lv_obj_set_style_radius(g_toast, 8, 0);
   lv_obj_center(g_toast);
@@ -5623,7 +6540,7 @@ static void build_home(void)
   lv_obj_set_ext_click_area(g_homebtn, 8);
   lv_obj_add_event_cb(g_homebtn, go_home_cb, LV_EVENT_CLICKED, NULL);
   lv_obj_t *hl = lv_label_create(g_homebtn);
-  lv_obj_set_style_text_font(hl, &lv_font_montserrat_24, 0);
+  lv_obj_set_style_text_font(hl, &UI_FONT_24, 0);
   lv_label_set_text(hl, LV_SYMBOL_HOME);
   lv_obj_center(hl);
   lv_obj_add_flag(g_homebtn, LV_OBJ_FLAG_HIDDEN);

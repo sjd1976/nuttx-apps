@@ -17,6 +17,7 @@
 
 #include <nuttx/config.h>
 
+#include <nuttx/audio/nuvi_pcm.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -150,7 +151,7 @@ int main(int argc, FAR char *argv[])
 
       int fd = open("/dev/audio0", O_WRONLY);
       int on = strcmp(argv[2], "on") == 0;
-      int ret = fd < 0 ? -errno : ioctl(fd, _AUDIOIOC(0x73), on);
+      int ret = fd < 0 ? -errno : ioctl(fd, PCMIOC_CALL, on);
 
       if (fd >= 0)
         {

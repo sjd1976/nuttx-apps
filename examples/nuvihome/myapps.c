@@ -25,10 +25,11 @@
 #include <lvgl/lvgl.h>
 #include <netutils/base64.h>
 
+#include "nuvi_paths.h"
 #include "myapps.h"
 
-#define MYAPPS_PLUGIN_DIR "/mnt/garmin/apps"
-#define MYAPPS_BIN_DIR    "/mnt/garmin/bin"
+#define MYAPPS_PLUGIN_DIR NUVI_DRIVE "/apps"
+#define MYAPPS_BIN_DIR    NUVI_DRIVE "/bin"
 #define MYAPPS_MAX_ITEMS  24
 
 struct myapps_item_s

@@ -1,7 +1,7 @@
 config EXAMPLES_NUVIGPS
-	tristate "nuvi52 / nuvi1390 GPS service + 'gps' command"
+	tristate "nuvi GPS service + 'gps' command"
 	default n
-	depends on MT3351_GPS || STA206X_GPS
+	depends on MT3351_GPS || STA206X_GPS || OMAP16XX_GPS
 	---help---
 		Boots the on-chip GPS core through /dev/gps0, answers its epochs
 		and computes position fixes (gps_nav.c).  NSH: gps start [rawfile] |

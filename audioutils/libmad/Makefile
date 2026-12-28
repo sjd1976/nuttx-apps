@@ -23,7 +23,11 @@
 include $(APPDIR)/Make.defs
 
 CSRCS += $(wildcard libmad/*.c)
+ifeq ($(CONFIG_ARCH_ARM)$(CONFIG_ARM_THUMB),y)
+CFLAGS += -DFPM_ARM -DSIZEOF_INT=4 -O2
+else
 CFLAGS += -DFPM_DEFAULT -DSIZEOF_INT=4
+endif
 CFLAGS += -Wno-shadow -Wno-stringop-overflow
 
 # Download and unpack libmad if no git repo found
