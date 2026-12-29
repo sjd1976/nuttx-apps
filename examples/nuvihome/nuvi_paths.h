@@ -20,4 +20,10 @@
 #  define NUVI_DRIVE  "/mnt/garmin"
 #endif
 
+#ifdef CONFIG_OMAP16XX_NAND
+#  define NUVI_CFG_DIR "/mnt/cfg"
+#else
+#  define NUVI_CFG_DIR NUVI_DRIVE
+#endif
+
 #endif

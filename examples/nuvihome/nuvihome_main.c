@@ -44,6 +44,9 @@
 
 #include "nuvi_paths.h"
 #include "fwu.h"
+#ifdef CONFIG_OMAP16XX_FWUPDATE
+#  include "fwu200.h"
+#endif
 #include "powertest.h"
 #include "ui_font.h"
 #ifdef CONFIG_AUDIOUTILS_LIBMAD
@@ -54,6 +57,7 @@
 #  include "phone.h"
 #  include "solar.h"
 #endif
+#include "tides.h"
 #ifdef CONFIG_NET_SLIP
 #  include "netapp.h"
 #  include "weather.h"
@@ -97,6 +101,7 @@ static int g_volume = 50;
 static bool g_indoor;                   /* GPS receiver kept off */
 static bool g_gpssim;                   /* indoors: simulated satellites */
 static int g_screenoff_min;             /* 0 = never */
+static char g_autostart[32];            /* "" = Home screen */
 static int g_bat_cap;                   /* learned battery mAh, 0 = unknown */
 static bool g_imperial;                 /* feet instead of metres */
 #ifndef CONFIG_EXAMPLES_NUVIHOME_UTCOFF_MIN
@@ -868,7 +873,13 @@ static void open_touchtest(void)
  * renamed, so a power cut during a save keeps the previous file.
  ****************************************************************************/
 
-#define SETTINGS_EMMC "/mnt/garmin/nuvi52.cfg"
+#ifdef CONFIG_OMAP16XX_NAND
+#  define SETTINGS_EMMC     "/mnt/cfg/nuvi200.cfg"
+#  define SETTINGS_EMMC_NEW "/mnt/cfg/nuvi200.new"
+#else
+#  define SETTINGS_EMMC     "/mnt/garmin/nuvi52.cfg"
+#  define SETTINGS_EMMC_NEW "/mnt/garmin/nuvi52.new"
+#endif
 #ifdef CONFIG_ARCH_BOARD_NUVI200                    /* may share a card with a 350 */
 #  define SETTINGS_SD "/mnt/sd/nuvi200.cfg"
 #else
@@ -908,6 +919,11 @@ static bool settings_write(FAR const char *path)
   fprintf(f, "volume %d\n", g_volume_init);
   fprintf(f, "indoor %d\ngpssim %d\nscreenoff %d\nunits %d\nutcoff %d\n",
           g_indoor, g_gpssim, g_screenoff_min, g_imperial, g_utcoff_min);
+  if (g_autostart[0] != '\0')
+    {
+      fprintf(f, "autostart %s\n", g_autostart);
+    }
+
   if (g_bat_cap > 0)
     {
       fprintf(f, "batcap %d\n", g_bat_cap);
@@ -965,7 +981,7 @@ static void settings_load(void)
 {
   static FAR const char * const paths[] =
   {
-    SETTINGS_EMMC, "/mnt/garmin/nuvi52.new", SETTINGS_SD
+    SETTINGS_EMMC, SETTINGS_EMMC_NEW, SETTINGS_SD
   };
 
   FAR const char *path = NULL;
@@ -986,6 +1002,7 @@ static void settings_load(void)
   while (fgets(line, sizeof(line), f) != NULL)
     {
       long c[6];
+      char auto_buf[32];
       int v;
 
       if (sscanf(line, "volume %d", &v) == 1)
@@ -1003,6 +1020,10 @@ static void settings_load(void)
       else if (sscanf(line, "screenoff %d", &v) == 1)
         {
           g_screenoff_min = v;
+        }
+      else if (sscanf(line, "autostart %31s", auto_buf) == 1)
+        {
+          strlcpy(g_autostart, auto_buf, sizeof(g_autostart));
         }
       else if (sscanf(line, "units %d", &v) == 1)
         {
@@ -3021,11 +3042,18 @@ static void set_hint(lv_obj_t *parent, int y, const char *text)
   lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
 }
 
+static void toast_show(const char *msg);
+
 static void set_save(void)
 {
   if (settings_save() == SAVED_NOWHERE)
     {
       printf("home: settings not saved\n");
+#if defined(CONFIG_ARCH_CHIP_OMAP16XX) && !defined(CONFIG_OMAP16XX_NAND)
+      toast_show("No SD card - not saved");
+#else
+      toast_show("Storage unavailable");
+#endif
     }
 }
 
@@ -3044,14 +3072,69 @@ static void screenoff_cb(lv_event_t *e)
   set_save();
 }
 
+static const struct
+{
+  const char *id;
+  const char *label;
+} g_autostart_opts[] =
+{
+  { "",        "Off (Home)" },
+  { "tides",   "Tides" },
+#ifdef CONFIG_NET_SLIP
+  { "weather", "Weather" },
+  { "webcams", "Webcams" },
+#endif
+#ifdef CONFIG_EXAMPLES_NUVIGPS
+  { "gps",     "GPS" },
+#endif
+#ifdef CONFIG_AUDIOUTILS_LIBMAD
+  { "music",   "Music" },
+#endif
+#ifdef CONFIG_EXAMPLES_NUVIBT
+  { "solar",   "Solar" },
+#endif
+  { "paint",   "Paint" },
+};
+
+static int autostart_index(void)
+{
+  const int n = (int)(sizeof(g_autostart_opts) / sizeof(g_autostart_opts[0]));
+
+  for (int i = 0; i < n; i++)
+    {
+      if (strcmp(g_autostart, g_autostart_opts[i].id) == 0)
+        {
+          return i;
+        }
+    }
+
+  return 0;
+}
+
+static void autostart_step_cb(lv_event_t *e)
+{
+  int dir = (int)(intptr_t)lv_event_get_user_data(e);
+  lv_obj_t *lbl = lv_obj_get_user_data(lv_event_get_current_target(e));
+  const int n = (int)(sizeof(g_autostart_opts) / sizeof(g_autostart_opts[0]));
+  int idx = (autostart_index() + dir + n) % n;
+
+  strlcpy(g_autostart, g_autostart_opts[idx].id, sizeof(g_autostart));
+  if (lbl != NULL)
+    {
+      lv_label_set_text(lbl, g_autostart_opts[idx].label);
+    }
+
+  set_save();
+}
+
 static void set_page_display(lv_obj_t *p)
 {
-  set_label(p, &UI_FONT_16, 0xffd060, 0, 4, "Brightness");
+  set_label(p, &UI_FONT_16, 0xffd060, 0, SCR_SMALL ? 2 : 4, "Brightness");
   lv_obj_t *val = set_label(p, &UI_FONT_16, 0xd0d8e0, SET_W - 52,
-                            34, "");
+                            SCR_SMALL ? 22 : 34, "");
   lv_obj_t *sl = lv_slider_create(p);
   lv_obj_set_size(sl, SET_W - 80, 16);
-  lv_obj_set_pos(sl, 10, 38);
+  lv_obj_set_pos(sl, 10, SCR_SMALL ? 26 : 38);
   lv_obj_set_ext_click_area(sl, 12);
   lv_slider_set_range(sl, 0, 100);
   lv_slider_set_value(sl, backlight_get(), LV_ANIM_OFF);
@@ -3064,7 +3147,8 @@ static void set_page_display(lv_obj_t *p)
     "Never", "1 min", "5 min", "15 min", "1 h", ""
   };
 
-  set_label(p, &UI_FONT_16, 0xd0d8e0, 0, 74, "Screen off after");
+  set_label(p, &UI_FONT_16, 0xd0d8e0, 0, SCR_SMALL ? 56 : 74,
+            "Screen off after");
   lv_obj_t *bm = lv_buttonmatrix_create(p);
   lv_buttonmatrix_set_map(bm, offs);
   lv_buttonmatrix_set_button_ctrl_all(bm, LV_BUTTONMATRIX_CTRL_CHECKABLE);
@@ -3078,8 +3162,8 @@ static void set_page_display(lv_obj_t *p)
         }
     }
 
-  lv_obj_set_size(bm, SET_W - 4, 46);
-  lv_obj_set_pos(bm, 0, 98);
+  lv_obj_set_size(bm, SET_W - 4, SCR_SMALL ? 38 : 44);
+  lv_obj_set_pos(bm, 0, SCR_SMALL ? 78 : 98);
   lv_obj_set_style_pad_all(bm, 3, 0);
   if (SCR_SMALL)
     {
@@ -3088,11 +3172,29 @@ static void set_page_display(lv_obj_t *p)
 
   lv_obj_set_style_text_font(bm, &UI_FONT_14, 0);
   lv_obj_add_event_cb(bm, screenoff_cb, LV_EVENT_VALUE_CHANGED, NULL);
-  set_hint(p, 154, SCR_SMALL ? "A tap or the power button wakes the screen.  "
-                               "The button also switches it off." :
-                   "Tap the dark screen (or press the power button) to "
-                   "wake it.  A short press of the power button switches "
-                   "the screen off at any time.");
+
+  int ay = SCR_SMALL ? 124 : 152;
+  int by = SCR_SMALL ? 146 : 176;
+  int bh = SCR_SMALL ? 34 : 36;
+  int bw = 44;
+  int idx = autostart_index();
+
+  set_label(p, &UI_FONT_16, 0x80e0ff, 0, ay, "Auto start at boot");
+  lv_obj_t *albl = set_label(p, &UI_FONT_16, 0xffffff, bw + 6,
+                             by + (bh - 18) / 2,
+                             g_autostart_opts[idx].label);
+  lv_obj_set_width(albl, SET_W - 4 - 2 * bw - 12);
+  lv_obj_set_style_text_align(albl, LV_TEXT_ALIGN_CENTER, 0);
+
+  lv_obj_t *bprev = set_button(p, 0, by, bw, LV_SYMBOL_LEFT,
+                               autostart_step_cb, (void *)(intptr_t)-1);
+  lv_obj_set_size(bprev, bw, bh);
+  lv_obj_set_user_data(bprev, albl);
+
+  lv_obj_t *bnext = set_button(p, SET_W - 4 - bw, by, bw, LV_SYMBOL_RIGHT,
+                               autostart_step_cb, (void *)(intptr_t)1);
+  lv_obj_set_size(bnext, bw, bh);
+  lv_obj_set_user_data(bnext, albl);
 }
 
 /* Sound */
@@ -4830,11 +4932,22 @@ static void toast_hide(lv_timer_t *t)
   lv_obj_add_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
 }
 
+static void toast_show(const char *msg)
+{
+  if (g_toast == NULL || msg == NULL)
+    {
+      return;
+    }
+
+  lv_label_set_text(g_toast, msg);
+  lv_obj_remove_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
+  lv_timer_t *t = lv_timer_create(toast_hide, 2000, NULL);
+  lv_timer_set_repeat_count(t, 1);
+}
+
 static void __attribute__((unused)) open_soon(void)
 {
-  lv_obj_remove_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
-  lv_timer_t *t = lv_timer_create(toast_hide, 1500, NULL);
-  lv_timer_set_repeat_count(t, 1);
+  toast_show("Coming soon");
 }
 
 struct tile_s
@@ -5186,6 +5299,7 @@ static void open_powertest(void) __attribute__((unused));
 #ifdef CONFIG_EXAMPLES_NUVIBT
 static void open_solar(void);
 #endif
+static void open_tides(void);
 #ifdef CONFIG_NET_SLIP
 static void open_net(void);
 static void open_weather(void);
@@ -5212,6 +5326,7 @@ static const struct tile_s g_apps[] =
 #ifdef CONFIG_EXAMPLES_NUVIBT
   { LV_SYMBOL_CHARGE,    "Solar",       0x278a52, open_solar },
 #endif
+  { LV_SYMBOL_TINT,      "Tides",       0x0d7a8a, open_tides },
 #ifdef CONFIG_NET_SLIP
   { LV_SYMBOL_TINT,      "Weather",     0x1a82c4, open_weather },
   { LV_SYMBOL_IMAGE,     "Webcams",     0x7a55b8, open_webcams },
@@ -5272,6 +5387,12 @@ static void open_solar(void)
   solar_build(app_screen(lv_color_hex(0x15191d)));
 }
 #endif
+static void open_tides(void)
+{
+  tides_build(app_screen(lv_color_hex(0x04101f)), g_homebtn, g_imperial,
+              utcoff_at(time(NULL)));
+}
+
 #ifdef CONFIG_NET_SLIP
 static void open_net(void)
 {
@@ -5297,15 +5418,7 @@ static int plugin_get_utcoff(void)
 
 static void plugin_toast(const char *msg)
 {
-  if (g_toast == NULL || msg == NULL)
-    {
-      return;
-    }
-
-  lv_label_set_text(g_toast, msg);
-  lv_obj_remove_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
-  lv_timer_t *t = lv_timer_create(toast_hide, 2000, NULL);
-  lv_timer_set_repeat_count(t, 1);
+  toast_show(msg);
 }
 
 static void plugin_go_home(void)
@@ -5372,6 +5485,7 @@ static const struct tile_s g_named[] =
   { NULL, "phone",     0, open_phone },
   { NULL, "solar",     0, open_solar },
 #endif
+  { NULL, "tides",     0, open_tides },
 #ifdef CONFIG_NET_SLIP
   { NULL, "net",       0, open_net },
   { NULL, "network",   0, open_net },
@@ -6738,7 +6852,11 @@ int main(int argc, FAR char *argv[])
 {
   if (argc > 1 && strcmp(argv[1], "fwu") == 0)
     {
+#ifdef CONFIG_OMAP16XX_FWUPDATE
+      return fwu200_cli(argc, argv);           /* console: Slot A NAND update */
+#else
       return fwu_cli(argc, argv);              /* console: update tests */
+#endif
     }
 #if defined(CONFIG_ELF) || defined(CONFIG_LIBC_DLFCN)
   if (argc > 1 && strcmp(argv[1], "b64dec") == 0)
@@ -6842,6 +6960,11 @@ int main(int argc, FAR char *argv[])
   else if (argc > 1)
     {
       open_named(argv[1]);
+    }
+  else if (g_autostart[0] != '\0')
+    {
+      printf("home: autostart %s\n", g_autostart);
+      open_named(g_autostart);
     }
 
   for (; ; )

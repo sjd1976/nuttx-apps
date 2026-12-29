@@ -6,9 +6,12 @@ STACKSIZE = $(CONFIG_EXAMPLES_NUVIHOME_STACKSIZE)
 MODULE    = $(CONFIG_EXAMPLES_NUVIHOME)
 
 MAINSRC = nuvihome_main.c
-CSRCS   = powertest.c
+CSRCS   = powertest.c tides.c
 ifneq ($(CONFIG_ARCH_CHIP_OMAP16XX),y)
 CSRCS  += fwu.c
+endif
+ifeq ($(CONFIG_OMAP16XX_FWUPDATE),y)
+CSRCS  += fwu200.c
 endif
 ifneq ($(CONFIG_EXAMPLES_NUVIGPS),)
 CSRCS  += globe.c
