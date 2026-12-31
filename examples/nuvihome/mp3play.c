@@ -29,10 +29,9 @@
 #include "mad.h"
 
 #include "mp3play.h"
-#include "nuvi_paths.h"
 
 
-#define ROOT           NUVI_DRIVE
+#define ROOT           "/mnt/media"
 #define MAXSONGS       4000
 #define MAXDEPTH       5
 #define INBUF          32768

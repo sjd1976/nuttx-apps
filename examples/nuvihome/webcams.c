@@ -34,12 +34,11 @@
 #include <lvgl/src/libs/tjpgd/tjpgd.h>
 #include <netutils/webclient.h>
 
-#include "nuvi_paths.h"
 #include "netapp.h"
 #include "ui_font.h"
 #include "webcams.h"
 
-#define CAMS_CFG  NUVI_DRIVE "/webcams.cfg"
+#define CAMS_CFG  "/mnt/media/webcams.cfg"
 
 #define MAXCAMS      64
 #define SHOW_SEC     60

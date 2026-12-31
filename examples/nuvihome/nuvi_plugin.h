@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Host/plugin ABI for dlopen()-loaded LVGL apps on /mnt/garmin/apps/<name>.so.
+ * Host/plugin ABI for dlopen()-loaded LVGL apps on /mnt/media/apps/<name>.so.
  ****************************************************************************/
 
 #ifndef __NUVI_PLUGIN_H

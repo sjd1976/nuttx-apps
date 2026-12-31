@@ -15,7 +15,7 @@
  * The UI gets per-satellite PRN / channel / C/N0 / tracking from the
  * channel dump; subframes go to gps_nav.c (ephemeris, almanac, week, TOW).
  * The measurement blocks go to gps_sta_meas.c (pseudoranges ->
- * gnav_solve() position fix).  Everything is appended to /mnt/garmin/gpslog.txt,
+ * gnav_solve() position fix).  Everything is appended to /mnt/media/gpslog.txt,
  * synced every 5 s.
  ****************************************************************************/
 
@@ -42,8 +42,8 @@
 #include "gps_sta_meas.h"
 #include "gps_state.h"
 
-#define LOGPATH     "/mnt/garmin/gpslog.txt"
-#define LOGOLD      "/mnt/garmin/gpslog.old"
+#define LOGPATH     "/mnt/media/gpslog.txt"
+#define LOGOLD      "/mnt/media/gpslog.old"
 #define LOGMAX      (4 * 1024 * 1024)
 #define TICKS_S     1019577u          /* coprocessor ticks per second */
 #ifndef GPS_SETTLE_MS

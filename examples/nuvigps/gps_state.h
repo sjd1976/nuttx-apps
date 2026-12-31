@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * nuvi 1390: GPS warm-start state kept across power-off on the GARMIN drive
- * (/mnt/garmin/.gps_state.bin; the unit has no RTC backup, so the time is
+ * (/mnt/cfg/.gps_state.bin; the unit has no RTC backup, so the time is
  * NOT known at start).  Portable (no OS calls): the same file builds on the
  * host (tools/nuvi1390/gpssim) for replay tests.
  *
@@ -26,7 +26,7 @@
 
 #include "gps_nav.h"
 
-#define GST_PATH          "/mnt/garmin/.gps_state.bin"
+#define GST_PATH          "/mnt/cfg/.gps_state.bin"
 #define GST_EPH_MAX_AGE   (4 * 3600.0)   /* |t - toe| that is still used, s */
 #define GST_NCO_RANGE     20000          /* warm search: nco +- this (NCO units) */
 #define GST_FILE_MAX      16384          /* 2 x 33 x 184 B orbits + header */

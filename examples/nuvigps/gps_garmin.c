@@ -40,6 +40,7 @@
 #define CMD_ADC_CAL    615
 #define ADC_BATTERY    3
 #define BAT_SECS       10
+#define MEASURE_MS     30000                     /* give up */
 
 static uint8_t g_msg[3 + 255];                   /* id, length, data, sum */
 static int g_len;                                /* -1: between packets */
@@ -155,7 +156,7 @@ static void next_request(uint32_t n)
     {
       send_msg(ID_COMMAND, cal, sizeof(cal));
     }
-  else if (n % BAT_SECS == 4)
+  else if (g_gps_measure || n % BAT_SECS == 4)
     {
       send_msg(ID_ADC_ASK, ask, sizeof(ask));
     }
@@ -182,6 +183,11 @@ static void on_battery(int raw)
       n = snprintf(s, sizeof(s), "bat %d", mv);
       write(fd, s, n);
       close(fd);
+    }
+
+  if (g_gps_measure)
+    {
+      g_gps_run = 0;                             /* that was all */
     }
 }
 
@@ -291,7 +297,11 @@ static void on_message(int id, FAR const uint8_t *p, int len)
   if (id == ID_PVT && len == 136)
     {
       on_pvt(p);
-      gps_publish();
+      if (!g_gps_measure)
+        {
+          gps_publish();
+        }
+
       next_request(g_gps_work.epochs);
     }
   else if (id == ID_SAT && len == 20)
@@ -356,6 +366,7 @@ int gps_receiver(void)
 {
   uint8_t buf[256];
   uint32_t t;
+  uint32_t t0 = gps_ms();
 
   g_fd = open("/dev/gps0", O_RDWR);              /* resets the receiver */
   if (g_fd < 0)
@@ -370,7 +381,7 @@ int gps_receiver(void)
   g_cal_lo = 0;
   g_cal_hi = 0;
   t = gps_ms();
-  while (g_gps_run)
+  while (g_gps_run && (!g_gps_measure || gps_ms() - t0 < MEASURE_MS))
     {
       int n = read(g_fd, buf, sizeof(buf));
       uint32_t good = g_gps_work.packets;

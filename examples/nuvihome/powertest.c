@@ -26,7 +26,7 @@
  * for 30 s, then 15 s) switches the unit off.  The first phase W (2 min)
  * is the "unplug now" time and is not analysed.
  *
- * Log /mnt/garmin/powerlog.txt: one line per 30 s (mean of the six 5 s
+ * Log /mnt/media/powerlog.txt: one line per 30 s (mean of the six 5 s
  * readings of /dev/power mv10, 0.1 mV) with phase, flags and battery
  * state, appended and fsync'd per line (open/close each time, so the file
  * survives the power-off and never holds the drive).  "# step" lines give
@@ -51,11 +51,11 @@
 
 #include <lvgl/lvgl.h>
 
-#include "nuvi_paths.h"
+#include "launcher.h"
 #include "powertest.h"
 #include "ui_font.h"
 
-#define LOG_PATH     NUVI_DRIVE "/powerlog.txt"
+#define LOG_PATH     "/mnt/media/powerlog.txt"
 #define TICK_MS      5000
 #define LOG_TICKS    6                          /* one log line per 30 s */
 #define WARMUP_S     120
@@ -395,7 +395,7 @@ static void start(int phase_min)
   struct tm tm;
   char when[32] = "clock not set";
 
-  if (g_pt.active)
+  if (powertest_active())
     {
       return;
     }
@@ -453,12 +453,13 @@ static void start(int phase_min)
 
 bool powertest_active(void)
 {
-  return g_pt.active;
+  return g_pt.active || rundown_active();
 }
 
 void powertest_key(void)
 {
   stop("power key");
+  rundown_stop();
 }
 
 static void start_cb(lv_event_t *e)

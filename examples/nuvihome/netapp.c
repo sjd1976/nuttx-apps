@@ -6,7 +6,7 @@
  * Settings page "Network" (CONFIG_NET_SLIP):
  *   - Toggle the SLIP link: sl1 (10.0.1.2) over /dev/usbnet when an ESP32
  *     on the USB port has internet, else sl0 (10.0.0.2) over /dev/btspp
- *   - Toggle Dropbear SSH server (port 22, requires /mnt/garmin/.passwd)
+ *   - Toggle Dropbear SSH server (port 22, requires /mnt/media/.passwd)
  *   - One-shot UDP SNTP clock sync (pool.ntp.org:123 -> CLOCK_REALTIME UTC)
  *   - Show SPP RX/TX/drop counters from /dev/bc5
  ****************************************************************************/
@@ -40,7 +40,6 @@
 #ifdef CONFIG_EXAMPLES_NUVIBT
 #  include "bt_vm.h"
 #endif
-#include "nuvi_paths.h"
 #include "netapp.h"
 #include "ui_font.h"
 
@@ -55,7 +54,7 @@
 #else                                  /* nuvi 52: no Bluetooth */
 #  define USB_IF       "sl0"
 #endif
-#define PASSWD_PATH  NUVI_DRIVE "/.passwd"
+#define PASSWD_PATH  "/mnt/media/.passwd"
 #define NTP_EPOCH_OFF  2208988800ULL
 
 #ifdef CONFIG_NETUTILS_DROPBEAR

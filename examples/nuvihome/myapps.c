@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Launcher "My Apps" screen:
- *   - Scans /mnt/garmin/apps/*.so (dlopen LVGL plugins)
- *   - Scans /mnt/garmin/bin/*     (standalone loadable ELF binaries)
+ *   - Scans /mnt/media/apps/NAME.so (dlopen LVGL plugins)
+ *   - Scans /mnt/media/bin/NAME     (standalone loadable ELF binaries)
  ****************************************************************************/
 
 #include <nuttx/config.h>
@@ -25,11 +25,10 @@
 #include <lvgl/lvgl.h>
 #include <netutils/base64.h>
 
-#include "nuvi_paths.h"
 #include "myapps.h"
 
-#define MYAPPS_PLUGIN_DIR NUVI_DRIVE "/apps"
-#define MYAPPS_BIN_DIR    NUVI_DRIVE "/bin"
+#define MYAPPS_PLUGIN_DIR "/mnt/media/apps"
+#define MYAPPS_BIN_DIR    "/mnt/media/bin"
 #define MYAPPS_MAX_ITEMS  24
 
 struct myapps_item_s
@@ -299,8 +298,8 @@ static void populate_list(void)
       lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
       lv_label_set_text(l,
                         "No apps found.\n\n"
-                        "Drop .so plugins in " MYAPPS_PLUGIN_DIR "\n"
-                        "or ELF binaries in " MYAPPS_BIN_DIR);
+                        "Drop .so plugins in the folder \"apps\"\n"
+                        "or ELF binaries in the folder \"bin\".");
       lv_obj_set_pos(l, 12, 24);
       return;
     }

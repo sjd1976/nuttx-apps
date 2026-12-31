@@ -10,7 +10,10 @@
  *       1. Sun & Sky    : time-of-day sky, glowing solar arc, daylight delta
  *       2. Moon & Cycle : 3D Lambertian-shaded Moon disk, rise/set, next full
  *       3. Schedule     : upcoming H/L rows + sensor water-level card
- *   - Tap anywhere to advance screens; optional 12 s AUTO rotation pill.
+ *       With internet also (Open-Meteo), for the ZIP code of the tide station:
+ *       Weather Now     : conditions, wind, humidity, rain chance, UV index
+ *       7-Day Forecast  : one row per day with a temperature range bar
+ *   - Tap anywhere to advance screens; optional AUTO rotation pill.
  *   - Embedded NOAA CO-OPS 37-constituent harmonic engine (238 coastal
  *     stations) + embedded US 3-digit ZIP prefix centroids (896 prefixes).
  *   - When CONFIG_NET_SLIP is online, optionally overlays live observed
@@ -36,15 +39,13 @@
 #  ifdef CONFIG_NET_SLIP
 #    include <netutils/webclient.h>
 #    include "netapp.h"
+#    include "wx_common.h"
 #  endif
 #  ifdef CONFIG_EXAMPLES_NUVIGPS
 #    include "nuvigps.h"
 #  endif
-#  include "nuvi_paths.h"
 #  include "ui_font.h"
 #  include "tides.h"
-#else
-#  define NUVI_DRIVE "/tmp"
 #endif
 
 #include "tides_astro.h"
@@ -62,19 +63,21 @@
 #endif
 
 #define TIDE_SMALL       (TIDES_SCR_W < 400)
-#define TIDE_CFG_SEL     NUVI_CFG_DIR "/tides_sel.cfg"
-#define TIDE_CFG_SEL_FB  NUVI_DRIVE "/tides_sel.cfg"
-#define TIDE_CFG_CUSTOM  NUVI_DRIVE "/tides.cfg"
-#define TIDE_CACHE_PATH  NUVI_DRIVE "/tides_cache.txt"
+#define TIDE_CFG_SEL     "/mnt/cfg/tides_sel.cfg"
+#define TIDE_CFG_SEL_FB  "/mnt/media/tides_sel.cfg"
+#define TIDE_CFG_CUSTOM  "/mnt/media/tides.cfg"
+#define TIDE_CACHE_PATH  "/mnt/media/tides_cache.txt"
 #define TIDE_RELAY       "http://10.0.1.1/get?"
 #define TIDE_MAX_HILO    24
 #define TIDE_NEAR_N      6
-#define TIDE_NSCREENS    5
+#define TIDE_NSCREENS    7
 #define TIDE_ROTATE_MS   20000
 #define TIDE_HOME_HIDE_MS 3000
 #define TIDE_REFRESH_SEC 900
 #define TIDE_RETRY_SEC   25
 #define TIDE_CUSTOM_MAX  12
+#define TIDE_WX_REFRESH  900
+#define TIDE_WX_MAX_AGE  (3 * 3600)    /* weather older than this is hidden */
 #define TIDE_HTTP_MAX    4096
 
 struct tide_pt_s
@@ -136,7 +139,56 @@ struct tide_sel_s
   double lon;
   char   zip[8];
   bool   autorotate;
+  bool   wx_ok;                  /* the ZIP code's place is known: */
+  char   wx_place[28];
+  double wx_lat;
+  double wx_lon;
 };
+
+/* Screens.  The two weather screens take part only while there is weather to
+ * show; everything else works offline.
+ */
+
+enum tide_screen_e
+{
+  TS_WAVE,
+  TS_SUN,
+  TS_SOLAR30,
+  TS_MOON,
+  TS_SCHED,
+  TS_WXNOW,
+  TS_WXWEEK,
+};
+
+static const uint8_t g_screen_order[TIDE_NSCREENS] =
+{
+  TS_WAVE, TS_WXNOW, TS_WXWEEK, TS_SUN, TS_SOLAR30, TS_MOON, TS_SCHED
+};
+
+static bool g_wx_on;                   /* weather screens are available */
+
+static bool tide_screen_on(int screen)
+{
+  return g_wx_on || (screen != TS_WXNOW && screen != TS_WXWEEK);
+}
+
+static int tide_next_screen(int screen)
+{
+  int i = 0;
+
+  while (i < TIDE_NSCREENS - 1 && g_screen_order[i] != screen)
+    {
+      i++;
+    }
+
+  do
+    {
+      i = (i + 1) % TIDE_NSCREENS;
+    }
+  while (!tide_screen_on(g_screen_order[i]));
+
+  return g_screen_order[i];
+}
 
 struct tide_data_s
 {
@@ -699,12 +751,31 @@ struct tide_solar30_s
   int    delta_30d_min;
 };
 
+/* OUT keeps its contents between calls */
+
 static void tide_compute_solar30(time_t now_utc, const char *st,
                                  double lat, double lon,
                                  struct tide_solar30_s *out)
 {
+  static time_t for_day = -1;
+  static double for_lat;
+  static double for_lon;
+  static int for_off;
+  int off0 = tide_station_utcoff_min(st, lon, now_utc);
+  time_t day = (now_utc + (time_t)off0 * 60) / 86400;
   bool first = true;
 
+  /* 30 days of sun times take over a second: once a day and place */
+
+  if (day == for_day && lat == for_lat && lon == for_lon && off0 == for_off)
+    {
+      return;
+    }
+
+  for_day = day;
+  for_lat = lat;
+  for_lon = lon;
+  for_off = off0;
   memset(out, 0, sizeof(*out));
   for (int i = 0; i < TIDE_SOLAR_DAYS; i++)
     {
@@ -846,12 +917,24 @@ static void draw_vgrad3(uint16_t *fb, int w, int h,
           b = b1 + (((b2 - b1) * t) >> 8);
         }
 
+      /* The dither pattern repeats every second pixel */
+
+      uint16_t c[2];
+      uint16_t *row = fb + y * w;
+
+      c[0] = rgb565_dither(0, y, r, g, b);
+      c[1] = rgb565_dither(1, y, r, g, b);
       for (int x = 0; x < w; x++)
         {
-          fb[y * w + x] = rgb565_dither(x, y, r, g, b);
+          row[x] = c[x & 1];
         }
     }
 }
+
+/* k = 256 - d2 * 256 / r2 needs a division per pixel, slow without a divide
+ * instruction (all four CPUs).  d2 grows by 2 * dx + 1 from the centre line
+ * outwards, so quotient and remainder are carried along instead.
+ */
 
 static void draw_glow(uint16_t *fb, int w, int h, int cx, int cy, int rad,
                       int r, int g, int b, int max_a)
@@ -870,18 +953,36 @@ static void draw_glow(uint16_t *fb, int w, int h, int cx, int cy, int rad,
   for (int y = y0; y <= y1; y++)
     {
       int dy = y - cy;
-      for (int x = x0; x <= x1; x++)
+      int d2 = dy * dy;
+      int q = d2 * 256 / r2;
+      int rem = d2 * 256 - q * r2;
+
+      for (int dx = 0; d2 < r2; dx++)
         {
-          int dx = x - cx;
-          int d2 = dx * dx + dy * dy;
-          if (d2 < r2)
+          int k = 256 - q;
+          int a = (max_a * k * k) >> 16;
+
+          if (a <= 0)
             {
-              int k = 256 - (d2 * 256) / r2;
-              int a = (max_a * k * k) >> 16;
-              if (a > 0)
-                {
-                  px_blend(fb, w, h, x, y, r, g, b, a);
-                }
+              break;                       /* only gets weaker further out */
+            }
+
+          if (cx + dx >= x0 && cx + dx <= x1)
+            {
+              px_blend(fb, w, h, cx + dx, y, r, g, b, a);
+            }
+
+          if (dx > 0 && cx - dx >= x0 && cx - dx <= x1)
+            {
+              px_blend(fb, w, h, cx - dx, y, r, g, b, a);
+            }
+
+          d2 += 2 * dx + 1;
+          rem += (2 * dx + 1) * 256;
+          while (rem >= r2)
+            {
+              rem -= r2;
+              q++;
             }
         }
     }
@@ -934,15 +1035,16 @@ static void draw_glass_card(uint16_t *fb, int w, int h,
                    px > x1 - rad ? (px - (x1 - rad)) : 0;
           int ly = py < y0 + rad ? (y0 + rad - py) :
                    py > y1 - rad ? (py - (y1 - rad)) : 0;
-          float dist = sqrtf((float)(lx * lx + ly * ly));
+          bool corner = lx > 0 && ly > 0;
+          float dist = corner ? sqrtf((float)(lx * lx + ly * ly)) : 0.0f;
 
-          if (lx > 0 && ly > 0 && dist > (float)rad + 0.5f)
+          if (corner && dist > (float)rad + 0.5f)
             {
               continue;
             }
 
           if (py == y0 || py == y1 || px == x0 || px == x1 ||
-              (lx > 0 && ly > 0 && dist > (float)rad - 0.8f))
+              (corner && dist > (float)rad - 0.8f))
             {
               int ta = (py <= y0 + rad) ? ba : (ba * 55 / 100);
               px_blend(fb, w, h, px, py, br, bg, bb, ta);
@@ -979,6 +1081,43 @@ static float moon_maria_shade(float nx, float ny, float nz)
   if (albedo < 0.44f) albedo = 0.44f;
   if (albedo > 1.0f)  albedo = 1.0f;
   return albedo;
+}
+
+/* Surface brightness of the moon, the same for every phase: computed once per
+ * disk size (about ten sine, exponential and power functions per pixel).
+ * Without memory for the table it is computed each time.
+ */
+
+static float moon_surface(int dx, int dy, int rad, float nx, float ny,
+                          float nz, float *limb)
+{
+  static float *tab;
+  static int tab_rad;
+  int side = 2 * rad + 3;
+  float *e;
+
+  if (tab_rad != rad)
+    {
+      free(tab);
+      tab = calloc((size_t)(side * side), 2 * sizeof(float));
+      tab_rad = rad;
+    }
+
+  if (tab == NULL)
+    {
+      *limb = 0.80f + 0.20f * powf(nz, 0.45f);
+      return moon_maria_shade(nx, ny, nz);
+    }
+
+  e = tab + 2 * ((dy + rad + 1) * side + dx + rad + 1);
+  if (e[0] == 0.0f)                        /* a real value is >= 0.44 */
+    {
+      e[1] = 0.80f + 0.20f * powf(nz, 0.45f);
+      e[0] = moon_maria_shade(nx, ny, nz);
+    }
+
+  *limb = e[1];
+  return e[0];
 }
 
 static void draw_moon_disk(uint16_t *fb, int w, int h,
@@ -1031,8 +1170,8 @@ static void draw_moon_disk(uint16_t *fb, int w, int h,
               lit = powf(ndotl, 0.58f);
             }
 
-          float limb = 0.80f + 0.20f * powf(nz, 0.45f);
-          float alb = moon_maria_shade(nx, ny, nz);
+          float limb;
+          float alb = moon_surface(dx, dy, rad, nx, ny, nz, &limb);
           float shade = 0.075f + 0.925f * lit;
           float val = shade * alb * limb;
 
@@ -1059,12 +1198,18 @@ static void draw_moon_disk(uint16_t *fb, int w, int h,
 static void draw_page_dots_bg(uint16_t *fb, int w, int h, int screen)
 {
   int y = h - 13;
-  int total_w = 16 + (TIDE_NSCREENS - 1) * 6 + (TIDE_NSCREENS - 1) * 8;
+  int n = g_wx_on ? TIDE_NSCREENS : TIDE_NSCREENS - 2;
+  int total_w = 16 + (n - 1) * 6 + (n - 1) * 8;
   int x = (w - total_w) / 2;
 
   for (int i = 0; i < TIDE_NSCREENS; i++)
     {
-      if (i == screen)
+      if (!tide_screen_on(g_screen_order[i]))
+        {
+          continue;
+        }
+
+      if (g_screen_order[i] == screen)
         {
           draw_glass_card(fb, w, h, x, y - 3, 16, 6, 3,
                           255, 255, 255, 235, 255, 255, 255, 235);
@@ -1406,7 +1551,7 @@ static void render_scene_wave(uint16_t *fb, int w, int h,
   if (now_px_x != NULL) *now_px_x = nx;
   if (now_px_y != NULL) *now_px_y = ny;
 
-  draw_page_dots_bg(fb, w, h, 0);
+  draw_page_dots_bg(fb, w, h, TS_WAVE);
 }
 
 static void render_scene_sun(uint16_t *fb, int w, int h,
@@ -1557,7 +1702,7 @@ static void render_scene_sun(uint16_t *fb, int w, int h,
   if (card_y_out != NULL) *card_y_out = card_y;
   if (card_h_out != NULL) *card_h_out = card_h;
 
-  draw_page_dots_bg(fb, w, h, 1);
+  draw_page_dots_bg(fb, w, h, TS_SUN);
 }
 
 struct tide_solar30_bounds_s
@@ -1989,7 +2134,7 @@ static void render_scene_solar30(uint16_t *fb, int w, int h,
                    255, 253, 238, 255);
   }
 
-  draw_page_dots_bg(fb, w, h, 2);
+  draw_page_dots_bg(fb, w, h, TS_SOLAR30);
 }
 
 static void render_scene_moon(uint16_t *fb, int w, int h,
@@ -2043,7 +2188,7 @@ static void render_scene_moon(uint16_t *fb, int w, int h,
                       255, 255, 255, 22, 255, 255, 255, 62);
     }
 
-  draw_page_dots_bg(fb, w, h, 3);
+  draw_page_dots_bg(fb, w, h, TS_MOON);
 }
 
 static void render_scene_sched(uint16_t *fb, int w, int h, int n_rows)
@@ -2071,8 +2216,152 @@ static void render_scene_sched(uint16_t *fb, int w, int h, int n_rows)
   draw_glass_card(fb, w, h, pad, sc_y, cw, sc_h, 10,
                   80, 210, 240, 28, 120, 225, 255, 80);
 
-  draw_page_dots_bg(fb, w, h, 4);
+  draw_page_dots_bg(fb, w, h, TS_SCHED);
 }
+
+#if defined(CONFIG_NET_SLIP) && !defined(TIDES_HOST_TEST)
+/* Sky colours for a WMO weather code: top, middle, bottom */
+
+static void wx_sky(int wmo, bool is_day, uint8_t c[9])
+{
+  static const uint8_t sky[6][9] =
+  {
+    { 22,  84, 150,  52, 126, 188,  96, 160, 204 },   /* clear day */
+    {  5,   9,  26,  12,  22,  52,  26,  40,  82 },   /* clear night */
+    { 46,  62,  82,  66,  84, 104,  88, 104, 120 },   /* clouds, fog */
+    { 18,  28,  44,  30,  46,  68,  46,  66,  88 },   /* rain */
+    { 50,  72,  98,  76, 100, 126, 108, 130, 152 },   /* snow */
+    { 14,  14,  28,  30,  30,  52,  52,  48,  72 },   /* thunderstorm */
+  };
+
+  int k = wmo >= 95 ? 5 :
+          (wmo >= 71 && wmo <= 77) || wmo == 85 || wmo == 86 ? 4 :
+          wmo >= 51 ? 3 : wmo >= 3 ? 2 : is_day ? 0 : 1;
+
+  memcpy(c, sky[k], 9);
+  if (!is_day && k >= 2)
+    {
+      for (int i = 0; i < 9; i++)
+        {
+          c[i] = c[i] * 6 / 10;
+        }
+    }
+}
+
+#define WXN_CARDS   4
+#define WXN_PAD     (TIDE_SMALL ? 12 : 20)
+#define WXN_GAP     (TIDE_SMALL ? 6 : 8)
+#define WXN_CARD_W  ((TIDES_SCR_W - 2 * WXN_PAD - 3 * WXN_GAP) / WXN_CARDS)
+#define WXN_CARD_Y  (TIDE_SMALL ? 134 : 162)
+#define WXN_CARD_H  (TIDE_SMALL ? 52 : 62)
+
+static void render_scene_wxnow(uint16_t *fb, int w, int h, int wmo,
+                               bool is_day)
+{
+  uint8_t c[9];
+
+  wx_sky(wmo, is_day, c);
+  draw_vgrad3(fb, w, h, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]);
+  for (int i = 0; i < WXN_CARDS; i++)
+    {
+      draw_glass_card(fb, w, h, WXN_PAD + i * (WXN_CARD_W + WXN_GAP),
+                      WXN_CARD_Y, WXN_CARD_W, WXN_CARD_H, 9,
+                      255, 255, 255, 26, 255, 255, 255, 70);
+    }
+
+  draw_page_dots_bg(fb, w, h, TS_WXNOW);
+}
+
+#define WXW_X       (TIDE_SMALL ? 8 : 12)
+#define WXW_Y       (TIDE_SMALL ? 31 : 38)
+#define WXW_ROW     (TIDE_SMALL ? 26 : 29)
+#define WXW_BAR_X0  (TIDE_SMALL ? 184 : 238)
+#define WXW_BAR_X1  (TIDE_SMALL ? 262 : 398)
+
+/* Colour of a temperature: blue (cold) over green to red (hot) */
+
+static void wx_temp_rgb(int c10, int rgb[3])
+{
+  static const int16_t stop[7][4] =
+  {
+    { -100, 120, 120, 235 }, {   0,  80, 160, 245 }, {  80,  70, 205, 225 },
+    {  150,  95, 215, 130 }, { 220, 250, 210,  80 }, { 290, 250, 145,  55 },
+    {  370, 235,  70,  60 }
+  };
+
+  int i = 0;
+  int t;
+
+  if (c10 < stop[0][0]) c10 = stop[0][0];
+  if (c10 > stop[6][0]) c10 = stop[6][0];
+  while (i < 5 && c10 > stop[i + 1][0]) i++;
+  t = (c10 - stop[i][0]) * 256 / (stop[i + 1][0] - stop[i][0]);
+  for (int k = 0; k < 3; k++)
+    {
+      rgb[k] = stop[i][k + 1] +
+               (stop[i + 1][k + 1] - stop[i][k + 1]) * t / 256;
+    }
+}
+
+static void render_scene_wxweek(uint16_t *fb, int w, int h,
+                                const struct wx_day_s *days, int n)
+{
+  int lo = 9999;
+  int hi = -9999;
+  int bw = WXW_BAR_X1 - WXW_BAR_X0;
+
+  draw_vgrad3(fb, w, h, 10, 26, 50, 18, 44, 78, 30, 62, 98);
+  draw_glass_card(fb, w, h, WXW_X, WXW_Y, w - 2 * WXW_X, 7 * WXW_ROW + 2, 10,
+                  255, 255, 255, 18, 255, 255, 255, 52);
+
+  for (int i = 0; i < n; i++)
+    {
+      if (days[i].tmin_c10 < lo) lo = days[i].tmin_c10;
+      if (days[i].tmax_c10 > hi) hi = days[i].tmax_c10;
+    }
+
+  if (hi <= lo) hi = lo + 10;
+  for (int i = 0; i < n; i++)
+    {
+      int y = WXW_Y + 1 + i * WXW_ROW;
+      int by = y + WXW_ROW / 2 - 3;
+      int xa = WXW_BAR_X0 + (days[i].tmin_c10 - lo) * bw / (hi - lo);
+      int xb = WXW_BAR_X0 + (days[i].tmax_c10 - lo) * bw / (hi - lo);
+
+      if (xb < xa + 6) xb = xa + 6;
+      if (xb > WXW_BAR_X1)
+        {
+          xb = WXW_BAR_X1;
+          xa = xb - 6 < xa ? xb - 6 : xa;
+        }
+
+      if (i > 0)
+        {
+          for (int x = WXW_X + 8; x < w - WXW_X - 8; x++)
+            {
+              px_blend(fb, w, h, x, y, 255, 255, 255, 28);
+            }
+        }
+
+      draw_glass_card(fb, w, h, WXW_BAR_X0, by, bw, 6, 3,
+                      0, 0, 0, 70, 0, 0, 0, 70);
+      for (int x = xa; x < xb; x++)
+        {
+          int rgb[3];
+          int e = x - xa < xb - 1 - x ? x - xa : xb - 1 - x;
+          int in = e == 0 ? 2 : e == 1 ? 1 : 0;     /* round ends */
+
+          wx_temp_rgb(lo + (x - WXW_BAR_X0) * (hi - lo) / bw, rgb);
+          for (int k = in; k < 6 - in; k++)
+            {
+              px_blend(fb, w, h, x, by + k, rgb[0], rgb[1], rgb[2], 255);
+            }
+        }
+    }
+
+  draw_page_dots_bg(fb, w, h, TS_WXWEEK);
+}
+#endif
 
 #ifndef TIDES_HOST_TEST
 
@@ -2083,7 +2372,8 @@ static void render_scene_sched(uint16_t *fb, int w, int h, int n_rows)
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct tide_sel_s g_sel =
 {
-  "9414290", "San Francisco", "CA", 37.81, -122.47, "", true
+  "9414290", "San Francisco", "CA", 37.81, -122.47, "", true,
+  false, "", 0.0, 0.0
 };
 static struct tide_data_s g_data;
 static struct tide_harm_day_s g_harm_day;
@@ -2107,6 +2397,19 @@ static bool g_busy;
 static char g_http_buf[TIDE_HTTP_MAX];
 static char g_http_io[768];
 static bool g_was_online;
+
+/* g_http_buf has one user at a time: held from the request to the end of
+ * parsing.  Never taken with g_lock held.
+ */
+
+static pthread_mutex_t g_http_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct wx_data_s g_wx;          /* g_lock */
+static char g_wx_name[28];             /* place g_wx is for */
+static uint32_t g_wx_place_gen;        /* changes with the selected place */
+static bool g_wx_busy;
+static bool g_sel_dirty;               /* a worker changed g_sel: save it */
+static time_t g_wx_next;               /* UI thread: earliest next request */
 #endif
 
 static struct
@@ -2151,8 +2454,8 @@ static time_t mono_s(void)
 
 static bool tide_compute_offline(time_t now_utc)
 {
-  struct tide_harm_day_s hd;
-  struct tide_data_s next;
+  static struct tide_harm_day_s hd;    /* static: large, UI thread only */
+  static struct tide_data_s next;
   int idx;
   bool ok = false;
 
@@ -2250,16 +2553,23 @@ static void save_sel(void)
       return;
     }
 
-  fprintf(f, "%s|%s|%s|%.4f|%.4f|%s|%d|%d\n",
+  fprintf(f, "%s|%s|%s|%.4f|%.4f|%s|%d|%d",
           g_sel.id, g_sel.name, g_sel.st, g_sel.lat, g_sel.lon,
           g_sel.zip, g_sel.autorotate ? 1 : 0, g_imperial ? 1 : 0);
+  if (g_sel.wx_ok)
+    {
+      fprintf(f, "|%s|%.4f|%.4f", g_sel.wx_place, g_sel.wx_lat,
+              g_sel.wx_lon);
+    }
+
+  fputc('\n', f);
   fclose(f);
 }
 
 static void load_sel(void)
 {
   FILE *f;
-  char line[128];
+  char line[192];
 
   if (g_sel_loaded)
     {
@@ -2270,7 +2580,7 @@ static void load_sel(void)
   load_custom_stations();
 
   f = fopen(TIDE_CFG_SEL, "r");
-  if (f == NULL && strcmp(TIDE_CFG_SEL, TIDE_CFG_SEL_FB) != 0)
+  if (f == NULL)
     {
       f = fopen(TIDE_CFG_SEL_FB, "r");
     }
@@ -2282,11 +2592,11 @@ static void load_sel(void)
 
   if (fgets(line, sizeof(line), f) != NULL)
     {
-      char *tok[8];
+      char *tok[11];
       int nt = 0;
       char *p = line;
 
-      while (nt < 8)
+      while (nt < 11)
         {
           tok[nt++] = p;
           p = strchr(p, '|');
@@ -2307,6 +2617,14 @@ static void load_sel(void)
             {
               g_imperial = atoi(tok[7]) != 0;
               g_unit_init = true;
+            }
+
+          if (nt >= 11)
+            {
+              strlcpy(g_sel.wx_place, tok[8], sizeof(g_sel.wx_place));
+              g_sel.wx_lat = atof(tok[9]);
+              g_sel.wx_lon = atof(tok[10]);
+              g_sel.wx_ok = true;
             }
         }
     }
@@ -2491,12 +2809,15 @@ static void *tide_worker(void *arg)
       memset(&next, 0, sizeof(next));
       strlcpy(next.station_id, sid, sizeof(next.station_id));
 
+      pthread_mutex_lock(&g_http_lock);
       if (http_get_relay(url))
         {
           next.npts = tide_parse_hilo_json(g_http_buf, next.pts,
                                            TIDE_MAX_HILO);
           next.valid = (next.npts >= 2);
         }
+
+      pthread_mutex_unlock(&g_http_lock);
     }
 
   if (next.valid)
@@ -2507,11 +2828,14 @@ static void *tide_worker(void *arg)
                "?date=latest&station=%s&product=water_level"
                "&datum=MLLW&units=english&time_zone=gmt&format=json",
                sid);
+      pthread_mutex_lock(&g_http_lock);
       if (http_get_relay(url))
         {
           next.live_valid = tide_parse_water_level_json(
               g_http_buf, &next.live_ft, &next.live_utc);
         }
+
+      pthread_mutex_unlock(&g_http_lock);
 
       next.fetched_utc = now;
       next.fetched_mono = mono_s();
@@ -2550,10 +2874,26 @@ static void *tide_worker(void *arg)
   return NULL;
 }
 
+/* Position and name of a 5-digit ZIP code (network) */
+
+static bool zip_resolve(const char *zip, double *lat, double *lon,
+                        char *place, size_t placesz)
+{
+  char url[160];
+  bool ok;
+
+  snprintf(url, sizeof(url),
+           TIDE_RELAY "https://api.zippopotam.us/us/%s", zip);
+  pthread_mutex_lock(&g_http_lock);
+  ok = http_get_relay(url) &&
+       tide_parse_zip_json(g_http_buf, lat, lon, place, placesz);
+  pthread_mutex_unlock(&g_http_lock);
+  return ok;
+}
+
 static void *zip_worker(void *arg)
 {
   char zip[8];
-  char url[160];
   double lat = 0.0;
   double lon = 0.0;
   char place[32];
@@ -2566,11 +2906,7 @@ static void *zip_worker(void *arg)
   pthread_mutex_unlock(&g_lock);
 
   netapp_ensure_up();
-  snprintf(url, sizeof(url),
-           TIDE_RELAY "https://api.zippopotam.us/us/%s", zip);
-
-  if (http_get_relay(url) &&
-      tide_parse_zip_json(g_http_buf, &lat, &lon, place, sizeof(place)))
+  if (zip_resolve(zip, &lat, &lon, place, sizeof(place)))
     {
       nr = tide_find_nearest(lat, lon, g_custom, g_ncustom, res, TIDE_NEAR_N);
     }
@@ -2591,6 +2927,112 @@ static void *zip_worker(void *arg)
   g_gen++;
   pthread_mutex_unlock(&g_lock);
   return NULL;
+}
+
+/* Weather for the ZIP code the tide station was chosen with.  Without a ZIP
+ * code, or while its place cannot be looked up: for the station itself.
+ */
+
+static void *wx_worker(void *arg)
+{
+  struct tide_sel_s sel;
+  struct wx_data_s next;
+  uint32_t place_gen;
+  char status[48];
+  bool found = false;
+  bool ok;
+
+  (void)arg;
+  pthread_mutex_lock(&g_lock);
+  sel = g_sel;
+  place_gen = g_wx_place_gen;
+  pthread_mutex_unlock(&g_lock);
+
+  netapp_ensure_up();
+  if (!sel.wx_ok && strlen(sel.zip) == 5)
+    {
+      found = zip_resolve(sel.zip, &sel.wx_lat, &sel.wx_lon,
+                          sel.wx_place, sizeof(sel.wx_place));
+      sel.wx_ok = found;
+    }
+
+  ok = wx_fetch(sel.wx_ok ? sel.wx_lat : sel.lat,
+                sel.wx_ok ? sel.wx_lon : sel.lon,
+                &next, status, sizeof(status)) == 0;
+
+  pthread_mutex_lock(&g_lock);
+  if (place_gen == g_wx_place_gen)
+    {
+      if (found)
+        {
+          g_sel.wx_ok = true;
+          g_sel.wx_lat = sel.wx_lat;
+          g_sel.wx_lon = sel.wx_lon;
+          strlcpy(g_sel.wx_place, sel.wx_place, sizeof(g_sel.wx_place));
+          g_sel_dirty = true;
+        }
+
+      if (ok)
+        {
+          g_wx = next;
+          strlcpy(g_wx_name, sel.wx_ok && sel.wx_place[0] ? sel.wx_place
+                                                          : sel.name,
+                  sizeof(g_wx_name));
+          g_gen++;
+        }
+    }
+
+  g_wx_busy = false;
+  pthread_mutex_unlock(&g_lock);
+  return NULL;
+}
+
+/* Called every 0.5 s while the app is open: starts a request when one is due
+ * and decides whether the weather screens are shown.
+ */
+
+static void wx_poll(bool online)
+{
+  time_t now = mono_s();
+  bool start;
+  bool save;
+
+  pthread_mutex_lock(&g_lock);
+  g_wx_on = g_wx.valid && now - g_wx.fetched_mono < TIDE_WX_MAX_AGE;
+  start = online && !g_wx_busy && now >= g_wx_next &&
+          (!g_wx.valid || now - g_wx.fetched_mono >= TIDE_WX_REFRESH);
+  if (start)
+    {
+      g_wx_busy = true;
+    }
+
+  save = g_sel_dirty;
+  g_sel_dirty = false;
+  pthread_mutex_unlock(&g_lock);
+
+  if (save)
+    {
+      save_sel();
+    }
+
+  if (start)
+    {
+      pthread_attr_t attr;
+      pthread_t th;
+
+      g_wx_next = now + TIDE_RETRY_SEC;
+      pthread_attr_init(&attr);
+      pthread_attr_setstacksize(&attr, 8192);
+      pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+      if (pthread_create(&th, &attr, wx_worker, NULL) != 0)
+        {
+          pthread_mutex_lock(&g_lock);
+          g_wx_busy = false;
+          pthread_mutex_unlock(&g_lock);
+        }
+
+      pthread_attr_destroy(&attr);
+    }
 }
 
 static void start_fetch(void)
@@ -2760,6 +3202,10 @@ static lv_obj_t *make_pill(lv_obj_t *p, int x, int y, int w, int h,
     {
       lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     }
+  else
+    {
+      lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);   /* the tap goes on */
+    }
 
   return b;
 }
@@ -2809,7 +3255,7 @@ static void screen_tap_cb(lv_event_t *e)
       return;
     }
 
-  g_ui.screen = (g_ui.screen + 1) % TIDE_NSCREENS;
+  g_ui.screen = tide_next_screen(g_ui.screen);
   g_ui.shown_rot_tick = lv_tick_get();
   redraw_current();
   tide_home_peek();
@@ -3435,10 +3881,207 @@ static void build_sched_overlay(const struct tide_data_s *data, time_t now_utc)
   lv_obj_center(cl);
 }
 
+#ifdef CONFIG_NET_SLIP
+static int wx_temp(int c10)
+{
+  int t10 = g_imperial ? c10 * 9 / 5 + 320 : c10;
+
+  return t10 >= 0 ? (t10 + 5) / 10 : (t10 - 5) / 10;
+}
+
+static int wx_speed(int kmh10)
+{
+  return g_imperial ? (kmh10 * 621 + 5000) / 10000 : (kmh10 + 5) / 10;
+}
+
+static lv_obj_t *wx_icon_box(int x, int y, int w, int h)
+{
+  lv_obj_t *box = lv_obj_create(g_ui.overlay);
+
+  lv_obj_remove_style_all(box);
+  lv_obj_set_pos(box, x, y);
+  lv_obj_set_size(box, w, h);
+  lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+  return box;
+}
+
+static lv_obj_t *make_lbl_w(int x, int y, int w, lv_text_align_t align,
+                            const lv_font_t *font, uint32_t hex,
+                            const char *txt)
+{
+  lv_obj_t *l = make_lbl(g_ui.overlay, x, y, font, hex, txt);
+
+  lv_obj_set_width(l, w);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
+  lv_obj_set_style_text_align(l, align, 0);
+  return l;
+}
+
+/* First day that is not over yet at the station */
+
+static int wx_today(const struct wx_data_s *d, time_t now_utc)
+{
+  time_t loc = now_utc + (time_t)g_utcoff_min * 60;
+  struct tm tm;
+  char ymd[16];
+  int i = 0;
+
+  gmtime_r(&loc, &tm);
+  snprintf(ymd, sizeof(ymd), "%04d-%02d-%02d", (tm.tm_year + 1900) & 0x1fff,
+           (tm.tm_mon + 1) & 0x1f, tm.tm_mday & 0x3f);
+  while (i < WX_DAYS - 1 && strcmp(d->days[i].date, ymd) < 0)
+    {
+      i++;
+    }
+
+  /* Clock not set, or data that does not fit it: count from the first day */
+
+  return strcmp(d->days[i].date, ymd) == 0 ? i : 0;
+}
+
+static void build_wxnow_overlay(const struct wx_data_s *d, const char *name,
+                                bool online, time_t now_utc)
+{
+  static const char * const uvname[5] =
+  {
+    "Low", "Moderate", "High", "Very high", "Extreme"
+  };
+
+  const struct wx_day_s *day = &d->days[wx_today(d, now_utc)];
+  int uv = (day->uv_x10 + 5) / 10;
+  int ix = TIDE_SMALL ? 8 : 34;
+  int iy = TIDE_SMALL ? 40 : 52;
+  int tx = TIDE_SMALL ? 116 : 154;
+  int pw = TIDE_SMALL ? 180 : 250;
+  char txt[4][3][24];
+  char buf[64];
+  char hm[16];
+  time_t t;
+
+  lv_obj_t *sp = make_pill(g_ui.overlay, 10, 8, pw, 28, 0x14324d, 0x7ad6ff,
+                           LV_OPA_70, station_tap_cb, NULL);
+  lv_obj_t *sl = make_lbl(sp, 0, 0, &UI_FONT_14, 0xdaf4ff, "");
+  snprintf(buf, sizeof(buf), "%s%s%s", name,
+           g_sel.wx_ok ? "  " : "", g_sel.wx_ok ? g_sel.zip : "");
+  lv_obj_set_width(sl, pw - 18);
+  lv_label_set_long_mode(sl, LV_LABEL_LONG_DOT);
+  lv_label_set_text(sl, buf);
+  lv_obj_align(sl, LV_ALIGN_LEFT_MID, 10, 0);
+
+  lv_obj_t *up = make_pill(g_ui.overlay, 10 + pw + 6, 8, TIDE_SMALL ? 38 : 44,
+                           28, 0x14324d, 0x7ad6ff, LV_OPA_70, unit_tap_cb,
+                           NULL);
+  lv_obj_t *ul = make_lbl(up, 0, 0, &UI_FONT_14, 0x9eeaff,
+                          g_imperial ? "\xc2\xb0" "F" : "\xc2\xb0" "C");
+  lv_obj_center(ul);
+
+  /* The icon cuts the crescent moon out with the colour behind it */
+
+  uint16_t px = g_ui.fb[(iy + 40) * TIDES_SCR_W + ix + 46];
+  wx_draw_icon(wx_icon_box(ix, iy, 100, 92), d->wmo, d->is_day != 0, true,
+               (uint32_t)(px >> 11) << 19 | (uint32_t)(px >> 5 & 63) << 10 |
+               (uint32_t)(px & 31) << 3);
+
+  snprintf(buf, sizeof(buf), "%d\xc2\xb0", wx_temp(d->temp_c10));
+  make_lbl(g_ui.overlay, tx, TIDE_SMALL ? 40 : 46, &UI_FONT_48, 0xffffff,
+           buf);
+  make_lbl(g_ui.overlay, tx, TIDE_SMALL ? 86 : 102, &UI_FONT_20, 0xffffff,
+           wx_desc(d->wmo, d->is_day != 0));
+  snprintf(buf, sizeof(buf), "Feels %d\xc2\xb0   H %d\xc2\xb0   "
+           "L %d\xc2\xb0", wx_temp(d->feels_c10), wx_temp(day->tmax_c10),
+           wx_temp(day->tmin_c10));
+  make_lbl(g_ui.overlay, tx, TIDE_SMALL ? 108 : 130, &UI_FONT_14, 0xdcebf8,
+           buf);
+
+  strlcpy(txt[0][0], TIDE_SMALL ? "WIND" :
+                     g_imperial ? "WIND MPH" : "WIND KM/H", 24);
+  snprintf(txt[0][1], 24, "%s %d", wx_compass(d->wind_deg),
+           wx_speed(d->wind_kmh10));
+  snprintf(txt[0][2], 24, "Gusts %d", wx_speed(d->gust_kmh10));
+
+  strlcpy(txt[1][0], "HUMIDITY", 24);
+  snprintf(txt[1][1], 24, "%d%%", d->humidity);
+  if (g_imperial)
+    {
+      int in100 = (int)((long)d->press_hpa10 * 2953 / 10000);
+      snprintf(txt[1][2], 24, "%d.%02d in", in100 / 100, in100 % 100);
+    }
+  else
+    {
+      snprintf(txt[1][2], 24, "%d hPa", (d->press_hpa10 + 5) / 10);
+    }
+
+  strlcpy(txt[2][0], "RAIN", 24);
+  snprintf(txt[2][1], 24, "%d%%", day->pop);
+  strlcpy(txt[2][2], "Today", 24);
+
+  strlcpy(txt[3][0], "UV INDEX", 24);
+  snprintf(txt[3][1], 24, "%d", uv);
+  strlcpy(txt[3][2], uvname[uv < 3 ? 0 : uv < 6 ? 1 : uv < 8 ? 2 :
+                            uv < 11 ? 3 : 4], 24);
+
+  for (int i = 0; i < WXN_CARDS; i++)
+    {
+      int x = WXN_PAD + i * (WXN_CARD_W + WXN_GAP);
+
+      make_lbl_w(x, WXN_CARD_Y + 4, WXN_CARD_W, LV_TEXT_ALIGN_CENTER,
+                 &UI_FONT_14, 0xbcd6ea, txt[i][0]);
+      make_lbl_w(x, WXN_CARD_Y + (TIDE_SMALL ? 18 : 20), WXN_CARD_W,
+                 LV_TEXT_ALIGN_CENTER, &UI_FONT_20, 0xffffff, txt[i][1]);
+      make_lbl_w(x, WXN_CARD_Y + (TIDE_SMALL ? 36 : 43), WXN_CARD_W,
+                 LV_TEXT_ALIGN_CENTER, &UI_FONT_14, 0xdcebf8, txt[i][2]);
+    }
+
+  t = d->fetched_wall + (time_t)g_utcoff_min * 60;
+  tide_fmt_hm((int)(t % 86400) / 60, hm, sizeof(hm), false);
+  snprintf(buf, sizeof(buf), "%s %s", online ? "Updated" : "Offline, from",
+           hm);
+  make_lbl_w(0, TIDE_SMALL ? 194 : 230, TIDES_SCR_W, LV_TEXT_ALIGN_CENTER,
+             &UI_FONT_14, 0xc4d8e8, buf);
+}
+
+static void build_wxweek_overlay(const struct wx_day_s *days, int n,
+                                 const char *name)
+{
+  char buf[16];
+
+  make_lbl(g_ui.overlay, 14, TIDE_SMALL ? 8 : 12, &UI_FONT_16, 0xc8f4ff,
+           "7-DAY FORECAST");
+  make_lbl_w(TIDES_SCR_W / 2, TIDE_SMALL ? 9 : 13, TIDES_SCR_W / 2 - 14,
+             LV_TEXT_ALIGN_RIGHT, &UI_FONT_14, 0x9ed0e8, name);
+
+  for (int i = 0; i < n; i++)
+    {
+      int y = WXW_Y + 1 + i * WXW_ROW;
+      int ty = y + (WXW_ROW - (TIDE_SMALL ? 14 : 16)) / 2;
+
+      make_lbl(g_ui.overlay, TIDE_SMALL ? 16 : 24, ty, &UI_FONT_14, 0xffffff,
+               i == 0 ? "Today" : days[i].day);
+      wx_draw_icon(wx_icon_box(TIDE_SMALL ? 58 : 84,
+                               y + (WXW_ROW - 28) / 2, 42, 28),
+                   days[i].wmo, true, false, 0x203a58);
+      if (days[i].pop > 0)
+        {
+          snprintf(buf, sizeof(buf), "%d%%", days[i].pop);
+          make_lbl_w(TIDE_SMALL ? 102 : 134, ty, TIDE_SMALL ? 36 : 44,
+                     LV_TEXT_ALIGN_RIGHT, &UI_FONT_14, 0x74ccff, buf);
+        }
+
+      snprintf(buf, sizeof(buf), "%d\xc2\xb0", wx_temp(days[i].tmin_c10));
+      make_lbl_w(WXW_BAR_X0 - 46, ty, 38, LV_TEXT_ALIGN_RIGHT, &UI_FONT_14,
+                 0xa8c4dc, buf);
+      snprintf(buf, sizeof(buf), "%d\xc2\xb0", wx_temp(days[i].tmax_c10));
+      make_lbl_w(WXW_BAR_X1 + 8, ty, 42, LV_TEXT_ALIGN_LEFT, &UI_FONT_14,
+                 0xffffff, buf);
+    }
+}
+#endif /* CONFIG_NET_SLIP */
+
 static void redraw_current(void)
 {
-  struct tide_data_s snap;
-  struct tide_harm_day_s hd_snap;
+  static struct tide_data_s snap;      /* static: large, UI thread only */
+  static struct tide_harm_day_s hd_snap;
   struct astro_day_s astro;
   time_t now_utc = time(NULL);
 
@@ -3458,9 +4101,19 @@ static void redraw_current(void)
       tide_compute_offline(now_utc);
     }
 
+  if (!tide_screen_on(g_ui.screen))
+    {
+      g_ui.screen = TS_WAVE;           /* the weather became too old */
+    }
+
   pthread_mutex_lock(&g_lock);
   snap = g_data;
   hd_snap = g_harm_day;
+#ifdef CONFIG_NET_SLIP
+  struct wx_data_s wx = g_wx;
+  char wx_name[28];
+  strlcpy(wx_name, g_wx_name, sizeof(wx_name));
+#endif
   g_ui.shown_gen = g_gen;
   strlcpy(g_ui.shown_status, g_status, sizeof(g_ui.shown_status));
   pthread_mutex_unlock(&g_lock);
@@ -3474,7 +4127,7 @@ static void redraw_current(void)
   astro_compute(now_utc, g_sel.lat, g_sel.lon, g_utcoff_min, &astro);
   lv_obj_clean(g_ui.overlay);
 
-  if (g_ui.screen == 0)
+  if (g_ui.screen == TS_WAVE)
     {
       float mn = 0.0f;
       float mx = 6.0f;
@@ -3483,26 +4136,42 @@ static void redraw_current(void)
                         NULL, NULL, &mn, &mx);
       build_wave_overlay(&hd_snap, &snap, now_utc, mn, mx);
     }
-  else if (g_ui.screen == 1)
+  else if (g_ui.screen == TS_SUN)
     {
       int cy = 0;
       int ch = 0;
       render_scene_sun(g_ui.fb, TIDES_SCR_W, TIDES_SCR_H, &astro, &cy, &ch);
       build_sun_overlay(&astro, cy, ch);
     }
-  else if (g_ui.screen == 2)
+  else if (g_ui.screen == TS_SOLAR30)
     {
-      struct tide_solar30_s s30;
+      static struct tide_solar30_s s30;
       struct tide_solar30_bounds_s bounds;
       tide_compute_solar30(now_utc, g_sel.st, g_sel.lat, g_sel.lon, &s30);
       render_scene_solar30(g_ui.fb, TIDES_SCR_W, TIDES_SCR_H, &s30, &bounds);
       build_solar30_overlay(&s30, &bounds);
     }
-  else if (g_ui.screen == 3)
+  else if (g_ui.screen == TS_MOON)
     {
       render_scene_moon(g_ui.fb, TIDES_SCR_W, TIDES_SCR_H, &astro);
       build_moon_overlay(&astro);
     }
+#ifdef CONFIG_NET_SLIP
+  else if (g_ui.screen == TS_WXNOW)
+    {
+      render_scene_wxnow(g_ui.fb, TIDES_SCR_W, TIDES_SCR_H, wx.wmo,
+                         wx.is_day != 0);
+      build_wxnow_overlay(&wx, wx_name, g_was_online, now_utc);
+    }
+  else if (g_ui.screen == TS_WXWEEK)
+    {
+      int first = wx_today(&wx, now_utc);
+
+      render_scene_wxweek(g_ui.fb, TIDES_SCR_W, TIDES_SCR_H,
+                          &wx.days[first], WX_DAYS - first);
+      build_wxweek_overlay(&wx.days[first], WX_DAYS - first, wx_name);
+    }
+#endif
   else
     {
       int nr = snap.valid ? 5 : 1;
@@ -3533,10 +4202,23 @@ static void select_station_cb(lv_event_t *e)
   strlcpy(g_sel.st, s->st, sizeof(g_sel.st));
   g_sel.lat = s->lat;
   g_sel.lon = s->lon;
-  if (g_ui.picker_tab == 0 && strlen(g_zip_query) >= 3)
+  if (g_ui.picker_tab != 0)
+    {
+      g_sel.zip[0] = '\0';             /* not chosen by ZIP code */
+      g_sel.wx_ok = false;
+    }
+  else if (strlen(g_zip_query) >= 3 && strcmp(g_sel.zip, g_zip_query) != 0)
     {
       strlcpy(g_sel.zip, g_zip_query, sizeof(g_sel.zip));
+      g_sel.wx_ok = false;
     }
+
+#ifdef CONFIG_NET_SLIP
+  g_wx.valid = false;                  /* fetched again for the new place */
+  g_wx_place_gen++;
+  g_wx_next = 0;
+  g_wx_on = false;
+#endif
 
   g_data.valid = false;
   g_data.live_valid = false;
@@ -3551,7 +4233,7 @@ static void select_station_cb(lv_event_t *e)
   }
   save_sel();
   picker_close();
-  g_ui.screen = 0;
+  g_ui.screen = TS_WAVE;
   redraw_current();
   start_fetch();
 }
@@ -3858,6 +4540,7 @@ static void tides_timer_cb(lv_timer_t *t)
     }
 
   g_was_online = online;
+  wx_poll(online);
 
   if (!g_busy && online)
     {
@@ -3882,7 +4565,7 @@ static void tides_timer_cb(lv_timer_t *t)
   if (g_ui.picker == NULL && g_sel.autorotate &&
       lv_tick_elaps(g_ui.shown_rot_tick) >= TIDE_ROTATE_MS)
     {
-      g_ui.screen = (g_ui.screen + 1) % TIDE_NSCREENS;
+      g_ui.screen = tide_next_screen(g_ui.screen);
       g_ui.shown_rot_tick = lv_tick_get();
       need_redraw = true;
     }
@@ -3995,6 +4678,7 @@ void tides_build(lv_obj_t *scr, lv_obj_t *homebtn, bool imperial_default,
 
 #ifdef CONFIG_NET_SLIP
   g_was_online = netapp_online();
+  wx_poll(g_was_online);
   if (g_was_online &&
       (!g_data.valid || strcmp(g_data.station_id, g_sel.id) != 0 ||
        !g_data.live_valid ||

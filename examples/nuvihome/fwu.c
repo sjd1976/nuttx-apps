@@ -28,7 +28,7 @@
 
 static const char * const g_fwu_paths[] =
 {
-  "/mnt/garmin/" FWU_FILE, "/mnt/sd/" FWU_FILE
+  "/mnt/media/" FWU_FILE, "/mnt/sd/" FWU_FILE
 };
 
 static uint32_t crc32_ieee(uint32_t c, const uint8_t *p, size_t n)

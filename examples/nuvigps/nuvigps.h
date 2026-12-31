@@ -28,6 +28,13 @@ int  gps_sim(double lat, double lon, double alt);   /* simulated receiver */
 int  gps_simulating(void);
 int  gps_stopped(void);               /* task gone: a new start will work */
 void gps_stop(void);
+
+/* nuvi 200: only the receiver can measure the battery.  gps_measure() runs
+ * it just until there is a reading in /dev/power, without a position.
+ */
+
+int  gps_measure(void);
+int  gps_measuring(void);
 int  gps_phase(void);
 void gps_snapshot(struct gnav *out);  /* copy of the state (no framer buffers) */
 

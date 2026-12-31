@@ -21,6 +21,7 @@
 
 extern volatile int g_gps_run;                   /* 0 = stop */
 extern volatile int g_gps_phase;
+extern volatile int g_gps_measure;               /* battery reading only */
 extern struct gnav g_gps_work;                   /* the protocol's own copy */
 
 void gps_publish(void);

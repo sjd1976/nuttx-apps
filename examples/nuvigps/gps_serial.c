@@ -24,6 +24,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 volatile int g_gps_run;
 static volatile int g_alive;
 volatile int g_gps_phase;
+volatile int g_gps_measure;
 static volatile int g_simmode;
 static struct gnav g_nav;                        /* published copy */
 static double g_simlat;
@@ -79,10 +80,24 @@ static int gps_task(int argc, FAR char *argv[])
   return 0;
 }
 
-static int start(int sim)
+static void forget(void)
+{
+  pthread_mutex_lock(&g_lock);
+  memset(&g_nav, 0, sizeof(g_nav));
+  g_nav.week = -1;
+  pthread_mutex_unlock(&g_lock);
+}
+
+static int start(int sim, int measure)
 {
   if (g_gps_run)
     {
+      if (g_gps_measure && !sim)
+        {
+          forget();
+          g_gps_measure = 0;                     /* carry on as normal */
+        }
+
       return OK;                                 /* already running */
     }
 
@@ -91,9 +106,13 @@ static int start(int sim)
       return -EBUSY;                             /* still stopping */
     }
 
-  memset(&g_nav, 0, sizeof(g_nav));
-  g_nav.week = -1;
+  if (!measure)
+    {
+      forget();                                  /* else keep the last fix */
+    }
+
   g_simmode = sim;
+  g_gps_measure = measure;
   g_gps_run = 1;
   g_alive = 1;
   g_gps_phase = GPS_PHASE_BOOT;
@@ -113,7 +132,7 @@ static int start(int sim)
 
 int gps_start(const char *rawlog)
 {
-  return start(0);                               /* no raw log here */
+  return start(0, 0);                             /* no raw log here */
 }
 
 int gps_sim(double lat, double lon, double alt)
@@ -126,7 +145,17 @@ int gps_sim(double lat, double lon, double alt)
   g_simlat = lat;
   g_simlon = lon;
   g_simalt = alt;
-  return start(1);
+  return start(1, 0);
+}
+
+int gps_measure(void)
+{
+  return g_gps_run ? -EBUSY : start(0, 1);
+}
+
+int gps_measuring(void)
+{
+  return g_gps_measure && !gps_stopped();
 }
 
 int gps_replay(const char *path, int speed)
@@ -151,7 +180,7 @@ void gps_stop(void)
 
 int gps_phase(void)
 {
-  return g_gps_phase;
+  return gps_measuring() ? GPS_PHASE_OFF : g_gps_phase;
 }
 
 void gps_snapshot(struct gnav *out)

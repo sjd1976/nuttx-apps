@@ -12,7 +12,7 @@
  *   bt mute on|off      call microphone mute
  *   bt pairsave         save the pairing list now (/dev/bc5 "pairsave")
  *   bt audio on|off     test hook: codec to the call (on) or media (off)
- * All messages are also logged to /mnt/garmin/btlog.txt by the service.
+ * All messages are also logged to /mnt/media/btlog.txt by the service.
  ****************************************************************************/
 
 #include <nuttx/config.h>

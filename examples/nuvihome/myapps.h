@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Launcher browser & runner for storage-backed apps:
- *   - /mnt/garmin/apps/*.so  (dlopen() LVGL plugins)
- *   - /mnt/garmin/bin/*      (standalone loadable ELF binaries)
+ *   - /mnt/media/apps/NAME.so (dlopen() LVGL plugins)
+ *   - /mnt/media/bin/NAME     (standalone loadable ELF binaries)
  ****************************************************************************/
 
 #ifndef __EXAMPLES_NUVIHOME_MYAPPS_H

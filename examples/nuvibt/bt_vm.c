@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * RoadTunes VM protocol client (see bt_vm.h): service thread reading
- * /dev/btvm, state snapshot, event ring, log /mnt/garmin/btlog.txt.
+ * /dev/btvm, state snapshot, event ring, log /mnt/media/btlog.txt.
  ****************************************************************************/
 
 #include <nuttx/config.h>
@@ -25,7 +25,7 @@
 #include "bt_vm.h"
 
 #define BT_DEV       "/dev/btvm"
-#define BT_LOG       "/mnt/garmin/btlog.txt"
+#define BT_LOG       "/mnt/media/btlog.txt"
 #define BT_LOG_MAX   (1024 * 1024)
 #define BT_RING      32
 

@@ -95,7 +95,7 @@ int main(int argc, char *argv[])
 
   if (argc > 1 && strcmp(argv[1], "logcheck") == 0)
     {
-      FILE *f = fopen(argc > 2 ? argv[2] : "/mnt/garmin/gpslog.txt", "r");
+      FILE *f = fopen(argc > 2 ? argv[2] : "/mnt/media/gpslog.txt", "r");
       static char line[1024];
       unsigned long lines = 0, bad = 0, bytes = 0, sessions = 0;
 
