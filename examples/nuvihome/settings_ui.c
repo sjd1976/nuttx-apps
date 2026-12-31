@@ -629,11 +629,11 @@ static void battery_tick(lv_timer_t *t)
     { "charge", "Charging",                    0x30c060 },
     { "full",   "Full",                        0x30c060 },
     { "fault",  "Charger stopped (fault)",     0xff5050 },
+    { "wait",   "On USB power",                0xa0a8b0 },
   };
 
   char line[440] = { 0 };
   char v[24];
-  bool gpsonly;
   int fd = open("/dev/power", O_RDONLY);
 
   if (fd < 0)
@@ -643,10 +643,6 @@ static void battery_tick(lv_timer_t *t)
 
   read(fd, line, sizeof(line) - 1);
   close(fd);
-
-  /* nuvi 200: the charger works alone and cannot be read */
-
-  gpsonly = strstr(line, "chgen=0 gauge=0") != NULL;
 
   if (pwr_field(line, "chg=", v, sizeof(v)) < 0)
     {
@@ -666,11 +662,6 @@ static void battery_tick(lv_timer_t *t)
           if (i == 3 && ma[0] != '\0')
             {
               lv_label_set_text_fmt(l[0], "%s (%s mA)", states[i].text, ma);
-            }
-          else if (i == 0 && gpsonly)
-            {
-              lv_label_set_text(l[0], strstr(line, "ext=1") != NULL ?
-                                "On USB power" : "On battery");
             }
           else if (strcmp(why, "-") != 0)
             {
@@ -764,7 +755,14 @@ static void battery_tick(lv_timer_t *t)
       snprintf(pcttxt, sizeof(pcttxt), "about %s%%", pct);
     }
 
-  if (gpsonly && b == 0)
+#ifdef BATTERY_BY_GPS
+  if (strstr(line, "ext=1") != NULL)              /* reads the supply */
+    {
+      strlcpy(battxt, "not known on USB", sizeof(battxt));
+    }
+  else
+#endif
+  if (b == 0)
     {
 #ifdef BATTERY_BY_GPS
       strlcpy(battxt, gps_stopped() ? "not known" : "measuring...",
@@ -778,15 +776,7 @@ static void battery_tick(lv_timer_t *t)
       snprintf(battxt, sizeof(battxt), "%d.%02d V", b / 1000, b % 1000 / 10);
     }
 
-  if (gpsonly)
-    {
-      strlcpy(curtxt, "not measured", sizeof(curtxt));
-      strlcpy(sectxt, "not measured", sizeof(sectxt));
-    }
-  else
-    {
-      snprintf(sectxt, sizeof(sectxt), "%d min %02d s", s / 60, s % 60);
-    }
+  snprintf(sectxt, sizeof(sectxt), "%d min %02d s", s / 60, s % 60);
 
   lv_label_set_text_fmt(l[1], "%s\n%s\n%s\n%s\n%s\n%s", pcttxt, battxt,
                         curtxt, usbtxt, ntctxt, sectxt);

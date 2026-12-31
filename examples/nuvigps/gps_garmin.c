@@ -10,7 +10,7 @@
  *   153   once per second: position, speed, time, error estimates
  *   154   one per satellite, the last one has number 255
  *   47    to the receiver: start (0 = normal)
- *   1011..1013, 1180   battery voltage, measured by the receiver's ADC
+ *   1011..1013, 1180   battery voltage and temperature, by the receiver's ADC
  ****************************************************************************/
 
 #include <nuttx/config.h>
@@ -39,6 +39,8 @@
 #define ID_ADC_CAL     1180
 #define CMD_ADC_CAL    615
 #define ADC_BATTERY    3
+#define ADC_THERMISTOR 0
+#define TEMP_TRIES     3                         /* measuring only */
 #define BAT_SECS       10
 #define MEASURE_MS     30000                     /* give up */
 
@@ -47,6 +49,7 @@ static int g_len;                                /* -1: between packets */
 static bool g_esc;
 static int g_fd;
 static int g_cal_lo;
+static int g_temp_tries;                         /* before the battery */
 static int g_cal_hi;
 
 static int le16(FAR const uint8_t *p)
@@ -139,7 +142,7 @@ static void next_request(uint32_t n)
     CMD_ADC_CAL & 0xff, CMD_ADC_CAL >> 8
   };
 
-  static const uint8_t ask[4] =
+  uint8_t ask[4] =
   {
     0, 0, ADC_BATTERY, 0
   };
@@ -156,9 +159,53 @@ static void next_request(uint32_t n)
     {
       send_msg(ID_COMMAND, cal, sizeof(cal));
     }
-  else if (g_gps_measure || n % BAT_SECS == 4)
+  else if (g_gps_measure || n % BAT_SECS == 4 || n % BAT_SECS == 9)
     {
+      if (g_gps_measure ? g_temp_tries > 0 : n % BAT_SECS == 9)
+        {
+          ask[2] = ADC_THERMISTOR;
+          g_temp_tries--;
+        }
+
       send_msg(ID_ADC_ASK, ask, sizeof(ask));
+    }
+}
+
+static void tell_power(FAR const char *what, int value)
+{
+  char s[16];
+  int fd = open("/dev/power", O_WRONLY);
+  int n;
+
+  if (fd >= 0)
+    {
+      n = snprintf(s, sizeof(s), "%s %d", what, value);
+      write(fd, s, n);
+      close(fd);
+    }
+}
+
+/* Thermistor on the upper side of a divider.  Fitted, not measured parts:
+ * 2.8 V supply, lower resistor 0.793 times the 25 C value, B = 3195; within
+ * 0.3 C of the stock software's reading from -2 to 60 C.
+ */
+
+static void on_thermistor(int raw)
+{
+  float mv;
+  float t;
+
+  if (g_cal_hi <= g_cal_lo)
+    {
+      return;
+    }
+
+  mv = (raw - g_cal_lo) * 2500.0f / (g_cal_hi - g_cal_lo);
+  if (mv > 200 && mv < 2400)                     /* else open or shorted */
+    {
+      t = 1 / (1 / 298.15f + logf((2800 - mv) / mv * 0.793f) / 3195);
+      tell_power("temp", lrintf(t - 273.15f));
+      g_temp_tries = 0;
     }
 }
 
@@ -166,25 +213,13 @@ static void next_request(uint32_t n)
 
 static void on_battery(int raw)
 {
-  char s[16];
-  int fd;
-  int n;
-  int mv;
-
   if (g_cal_hi <= g_cal_lo)
     {
       return;
     }
 
-  mv = (raw - g_cal_lo) * 2500 / (g_cal_hi - g_cal_lo) * 1936 / 806;
-  fd = open("/dev/power", O_WRONLY);
-  if (fd >= 0)
-    {
-      n = snprintf(s, sizeof(s), "bat %d", mv);
-      write(fd, s, n);
-      close(fd);
-    }
-
+  tell_power("bat", (raw - g_cal_lo) * 2500 / (g_cal_hi - g_cal_lo) *
+                    1936 / 806);
   if (g_gps_measure)
     {
       g_gps_run = 0;                             /* that was all */
@@ -317,6 +352,11 @@ static void on_message(int id, FAR const uint8_t *p, int len)
     {
       on_battery(le16(p));
     }
+  else if (id == ID_ADC_VALUE && len == 4 &&
+           le16(p + 2) == ADC_THERMISTOR)
+    {
+      on_thermistor(le16(p));
+    }
 }
 
 static void on_byte(uint8_t c)
@@ -379,6 +419,7 @@ int gps_receiver(void)
   g_len = -1;
   g_esc = false;
   g_cal_lo = 0;
+  g_temp_tries = TEMP_TRIES;
   g_cal_hi = 0;
   t = gps_ms();
   while (g_gps_run && (!g_gps_measure || gps_ms() - t0 < MEASURE_MS))
